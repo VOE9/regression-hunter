@@ -1,0 +1,101 @@
+# Methodology
+
+## The idea
+
+When a maintainer fixes a missing-authorization (or similarly structural)
+bug, the fix almost always lives in one function, in one file. If that
+function has siblings — other files in the same directory, or other
+functions handling the same kind of resource elsewhere in the codebase —
+there is a real, recurring chance that the same missing check exists in
+one of them too, simply because nobody thought to check every sibling
+when writing the original fix.
+
+This is not a hypothesis. It is a pattern with a name (**variant
+analysis**) and a body of published research and industry practice behind
+it:
+
+- Semgrep's engineering blog describes exactly this technique for finding
+  more instances of a known vulnerability class across a codebase after
+  one instance is found: ["Finding More Zero Days Through Variant
+  Analysis"](https://semgrep.dev/blog/2025/finding-more-zero-days-through-variant-analysis/).
+- Academic work on the Linux kernel found and characterized this exact
+  failure mode at scale — patches that update only a subset of
+  structurally similar code locations while leaving others unpatched
+  ("Characteristics, Root Causes, and Detection of Incomplete Security Bug
+  Fixes in the Linux Kernel," 2025).
+- It is also simply what this project's own author did by hand, twice, in
+  the course of researching two different real projects before building
+  this tool: found `portainer/portainer`'s GHSA-cqpq-2fgr-8mvc (a missing
+  authorization check on `customtemplate_file.go`), noticed its sibling
+  file `customtemplate_git_fetch.go` in the same directory never received
+  the equivalent check, and confirmed it live against a locally-built,
+  unmodified copy of the real server. `go-gitea/gitea`'s own advisory
+  history (84 published advisories at the time of writing, several
+  explicitly titled "sibling endpoint not covered" or "incomplete fix")
+  shows this is not a one-off pattern — it is one of the most common ways
+  real, mature, actively-audited projects still end up with a residual
+  vulnerability after a genuine, good-faith fix.
+
+## The pipeline
+
+1. **Fetch.** Pull every published GitHub Security Advisory for the
+   target repository via the public API.
+2. **Extract a fix signature.** Parse each advisory's own text — GitHub
+   Security Advisories very often include an "Affected Code" section with
+   a vulnerable snippet and a "secure reference" / fixed snippet, plus an
+   explicit file path. From the fixed snippet, extract identifiers that
+   look like protective calls (authorization checks, scope checks, policy
+   gates — see `PROTECTIVE_KEYWORDS` in `extract.py` for the exact
+   keyword list, which is intentionally broad and cross-language).
+3. **Search for siblings.** In a local clone of the target repository,
+   check files in the same directory as the advisory's origin file for
+   the presence of those same protective symbols. A file that handles the
+   same kind of resource but contains none of them is a high-confidence
+   candidate. A secondary, lower-confidence pass searches the whole repo
+   for files whose path matches several of the advisory's own topic
+   keywords.
+4. **Report, not conclude.** Every candidate is presented for manual
+   review with an explicit confidence tier and a plain statement that most
+   candidates will be false positives. This tool never claims to have
+   found a vulnerability — only a place worth a human reading it.
+
+## Why "candidates for review," never "findings"
+
+The bug bounty and open-source security community has a documented,
+worsening problem with AI-assisted tools generating large volumes of
+low-quality, unverified vulnerability reports that overwhelm triage
+capacity (see the README for sources). A tool that outputs "vulnerability
+found" without a human reading the actual code is part of that problem,
+not a solution to it. This tool is deliberately scoped to do less than
+that: narrow a codebase with hundreds of files down to a handful worth a
+researcher's actual attention, and stop there. The verification step —
+reading the flagged file, understanding whether the missing check
+actually matters in context, and building a real proof of concept — stays
+a human task, on purpose.
+
+## Known limitations (read before trusting a "0 candidates" result)
+
+- **Advisory text quality varies.** Extraction depends entirely on the
+  advisory being well-written with a clear vulnerable/fixed code pair.
+  Terse advisories, or ones that describe a fix only in prose, yield a
+  `FixSignature` with no protective symbols — and, correctly, no
+  candidates. That is a limit of this tool, not evidence the project has
+  no similar bugs elsewhere.
+- **Keyword matching is not semantic.** `PROTECTIVE_KEYWORDS` is a
+  substring heuristic. It will both miss real protective calls that don't
+  match any keyword, and occasionally flag identifiers that merely share
+  a keyword substring without being a security check at all. Always read
+  the candidate file — never the tool's confidence label — before
+  deciding anything.
+- **A generic, pervasive project vocabulary produces noisy repo-wide
+  matches.** If the resource an advisory describes is central to the
+  whole project (e.g. "stack" in a project about deploying stacks), the
+  repo-wide keyword pass will surface many weak, `low`-confidence
+  candidates. This is expected; they are labeled accordingly and are the
+  lowest-priority tier to review.
+- **This tool has no notion of programming-operation type.** It does not
+  know that a `create_x.go` handler legitimately doesn't need the same
+  "does the caller own this existing resource" check that a `get_x.go`
+  handler does. Expect same-directory, high-confidence candidates that
+  are false positives for exactly this reason — reviewing them is fast,
+  but budget a few minutes per advisory for it.

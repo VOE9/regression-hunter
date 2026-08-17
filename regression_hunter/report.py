@@ -1,0 +1,79 @@
+"""Renders the pipeline's output as a Markdown report for a human researcher."""
+from __future__ import annotations
+
+from .models import Candidate, FixSignature
+
+CONFIDENCE_LABEL = {
+    "high": "High — same directory as the fix, zero protective symbols present",
+    "medium": "Medium — same directory, partially protected, or fewer keyword matches",
+    "low": "Low — repo-wide keyword match only, weakest signal",
+}
+
+
+def render_report(signatures_and_candidates: list[tuple[FixSignature, list[Candidate]]], repo_label: str) -> str:
+    lines: list[str] = []
+    lines.append(f"# regression-hunter report — {repo_label}")
+    lines.append("")
+    lines.append(
+        "**This report lists CANDIDATES for manual review. It does not claim "
+        "any of them are vulnerabilities.** Every entry below is a heuristic "
+        "guess seeded from the target project's own published security "
+        "advisories — verify each one by reading the actual code before "
+        "concluding anything. See METHODOLOGY.md for how this works and why."
+    )
+    lines.append("")
+
+    total_candidates = sum(len(c) for _, c in signatures_and_candidates)
+    advisories_with_hits = sum(1 for _, c in signatures_and_candidates if c)
+    lines.append(
+        f"Processed {len(signatures_and_candidates)} advisories; "
+        f"{advisories_with_hits} produced at least one candidate; "
+        f"{total_candidates} candidates total."
+    )
+    lines.append("")
+
+    for sig, candidates in signatures_and_candidates:
+        if not candidates:
+            continue
+
+        adv = sig.advisory
+        lines.append(f"## {adv.ghsa_id}{f' / {adv.cve_id}' if adv.cve_id else ''} — {adv.summary}")
+        lines.append("")
+        lines.append(f"- **Severity:** {adv.severity or 'unknown'}")
+        if adv.cwe_ids:
+            lines.append(f"- **CWE:** {', '.join(adv.cwe_ids)}")
+        if adv.html_url:
+            lines.append(f"- **Advisory:** {adv.html_url}")
+        if sig.origin_file:
+            lines.append(f"- **Fixed file (per advisory text):** `{sig.origin_file}`")
+        if sig.protective_symbols:
+            lines.append(f"- **Extracted protective symbol(s):** {', '.join(f'`{s}`' for s in sig.protective_symbols)}")
+        lines.append("")
+
+        for cand in candidates:
+            lines.append(f"### Candidate: `{cand.file_path}`")
+            lines.append("")
+            lines.append(f"**Confidence:** {CONFIDENCE_LABEL.get(cand.confidence, cand.confidence)}")
+            lines.append("")
+            lines.append(cand.rationale)
+            lines.append("")
+            lines.append(
+                "**Next step:** open this file and manually check whether the same "
+                "protective logic that this advisory added elsewhere genuinely "
+                "applies here and is genuinely missing. Most candidates will turn "
+                "out to be false positives — that is expected and fine; this tool's "
+                "job is to narrow a large codebase down to a short list worth reading."
+            )
+            lines.append("")
+            lines.append("---")
+            lines.append("")
+
+    if total_candidates == 0:
+        lines.append(
+            "No candidates found in this pass. This can genuinely mean the "
+            "project's own fixes were applied thoroughly — a negative result "
+            "here is a real (if less exciting) finding, not a tool failure."
+        )
+        lines.append("")
+
+    return "\n".join(lines)
