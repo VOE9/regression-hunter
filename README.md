@@ -65,11 +65,14 @@ python3 -m regression_hunter portainer/portainer --clone-path ./portainer
 Advisory `GHSA-cqpq-2fgr-8mvc` (CVE-2026-44884) fixed a missing
 authorization check in `customtemplate_file.go`. This tool independently
 flags its sibling file in the same directory, `customtemplate_git_fetch.go`,
-as a **high-confidence candidate** — correctly, and without being told in
-advance: this file was later confirmed, by hand, to have the exact same
-missing-authorization bug, live-verified against a real running build of
-the project. See this project's companion vulnerability research for the
-full writeup.
+as a **high-confidence candidate**, without being told in advance.
+
+That candidate was then checked by hand against a running build, confirmed
+to have the same missing template-level authorization check, and reported
+privately to the maintainers. It is now published as
+[GHSA-6r22-33xp-p9xp](https://github.com/portainer/portainer/security/advisories/GHSA-6r22-33xp-p9xp)
+(Moderate; fixed in Portainer 2.45.5 and 3.2.0), which describes it as an
+incomplete fix of CVE-2026-44884.
 
 That result is what this tool is for: it would have gotten a researcher
 to the right file directly, instead of by manually reading the advisory

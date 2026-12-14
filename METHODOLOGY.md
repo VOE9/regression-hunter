@@ -29,7 +29,9 @@ it:
   authorization check on `customtemplate_file.go`), noticed its sibling
   file `customtemplate_git_fetch.go` in the same directory never received
   the equivalent check, and confirmed it live against a locally-built,
-  unmodified copy of the real server. `go-gitea/gitea`'s own advisory
+  unmodified copy of the real server. It was reported privately and is now
+  published as [GHSA-6r22-33xp-p9xp](https://github.com/portainer/portainer/security/advisories/GHSA-6r22-33xp-p9xp).
+  `go-gitea/gitea`'s own advisory
   history (84 published advisories at the time of writing, several
   explicitly titled "sibling endpoint not covered" or "incomplete fix")
   shows this is not a one-off pattern — it is one of the most common ways
