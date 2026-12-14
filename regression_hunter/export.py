@@ -24,6 +24,7 @@ def _candidate_dict(sig: FixSignature, c: Candidate) -> dict:
         "peer_total": c.peer_total,
         "fixed_file": c.origin_file or sig.origin_file,
         "fix_commit": c.fix_commit,
+        "function": c.function,
         "rationale": c.rationale,
     }
 
@@ -44,7 +45,8 @@ def to_json(results: list[tuple[FixSignature, list[Candidate]]], repo_label: str
                 "fix_commits": sig.fix_commits_used,
                 "fixed_files": sig.all_origin_files(),
                 "guards": [
-                    {"symbol": g.symbol, "file": g.file_path, "line": g.line, "commit": g.commit}
+                    {"symbol": g.symbol, "file": g.file_path, "line": g.line, "commit": g.commit,
+                     "function": g.function}
                     for g in sig.guard_evidence
                 ] or [{"symbol": s} for s in sig.protective_symbols],
                 "candidates": [_candidate_dict(sig, c) for c in cands],

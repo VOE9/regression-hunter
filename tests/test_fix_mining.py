@@ -280,3 +280,44 @@ def test_snake_case_guard_names(name, expected):
 def test_route_table_mutation_detection(src, expected):
     from regression_hunter.consensus import registers_mutation
     assert registers_mutation(src) is expected
+
+
+@pytest.mark.parametrize("line,token", [
+    ("        if user.role != 'admin':", "role-check:admin"),
+    ('    if u.Role == "owner" {', "role-check:owner"),
+    ("        if ($user->role !== 'admin') {", "role-check:admin"),
+    ("    if 'admin' not in user.roles:", "role-check:admin"),
+    ("    if not request.user.is_superuser:", "role-check:is_superuser"),
+    ("            and user.role == 'admin'", "role-check:admin"),
+])
+def test_role_check_is_a_guard(line, token):
+    from regression_hunter.gitfix import extract_guard_tokens, symbol_present
+    assert token in extract_guard_tokens(line)
+    assert symbol_present(line, token)
+    assert not symbol_present("x = 1\n", token)
+
+
+@pytest.mark.parametrize("line", [
+    "    user.role = 'admin'",
+    "    {'role': 'admin', 'name': 'x'}",
+    "    $user->isSuperUser()",  # a call: already a guard token by name, not a flag
+])
+def test_role_assignment_is_not_a_check(line):
+    from regression_hunter.gitfix import extract_guard_tokens
+    assert not [t for t in extract_guard_tokens(line) if t.startswith("role-check:")]
+
+
+@pytest.mark.parametrize("text", [
+    "async def f(user=Depends(get_admin_user)):\n",
+    "r.Use(middleware.RequireAdmin())\n",
+    "@admin_required\ndef f(): pass\n",
+    "if (!$user->isAdmin()) abort(403);\n",
+])
+def test_equivalent_role_gates_count_as_the_role_check(text):
+    from regression_hunter.gitfix import symbol_present
+    assert symbol_present(text, "role-check:admin")
+
+
+def test_unrelated_admin_words_are_not_a_role_gate():
+    from regression_hunter.gitfix import symbol_present
+    assert not symbol_present("url = admin_url('x')\nlog('admin')\n", "role-check:admin")

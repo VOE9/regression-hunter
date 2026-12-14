@@ -36,6 +36,18 @@ _DENY_IDENT_RE = re.compile(
 _GO_TYPE_CHECK_RE = re.compile(r"^\s*(?:if|case)\b.*?\.\(\s*\*?([A-Z]\w*)\s*\)")
 # Ownership comparisons: `message.user_id != user.id`, `$doc->owner_id !== $user->id`,
 # `x.UserID != u.ID`. The token names the field, e.g. `owner-check:user_id`.
+# Role checks: `user.role != 'admin'`, `u.Role == "owner"`, `$user->role !== 'admin'`,
+# `'admin' in user.roles`, and boolean flags `user.is_superuser`, `$user->isSuperUser`.
+# Token: `role-check:admin`, `role-check:is_superuser`.
+_ROLE_VALUE_RE = re.compile(
+    r"(?:\.|->|\[['\"])roles?['\"]?\]?\s*(?:!==?|===?|not\s+in|in)\s*[\[(]?\s*['\"](\w+)['\"]"
+    r"|['\"](\w+)['\"]\s*(?:!==?|===?|not\s+in|in)\s*\$?\w+(?:\.|->)roles?\b",
+    re.I,
+)
+ROLE_FLAGS = ("is_admin", "is_superuser", "is_superadmin", "is_staff", "is_owner",
+              "isadmin", "issuperuser", "issuperadmin", "isowner", "issuper")
+_ROLE_FLAG_RE = re.compile(r"(?:\.|->)(" + "|".join(ROLE_FLAGS) + r")\b(?!\s*\()", re.I)
+_CONDITION_RE = re.compile(r"^\s*(?:\}\s*)?(?:if|elif|elseif|else\s+if|unless|and|or|&&|\|\||not|!|return|assert)\b|^\s*(?:and|or|&&|\|\|)\s", re.I)
 OWNER_FIELDS = r"(?:user_?id|owner_?id|author_?id|creator_?id|created_?by|owner|user)"
 _OWNER_CHECK_RE = re.compile(
     rf"(?:\.|->)({OWNER_FIELDS})\s*(?:!==?|===?)\s*\$?\w+(?:\.|->)(?:id|ID|Id|get_?[Ii]d\(\))\b"
@@ -86,7 +98,7 @@ _REQUIRE_PREFIX_RE = re.compile(r"^(?:[Rr]equire|[Ee]nsure|[Mm]ust)(?:[A-Z_])")
 
 
 def last_segment(symbol: str) -> str:
-    for prefix in ("deny:", "type-check:", "owner-check:"):
+    for prefix in ("deny:", "type-check:", "owner-check:", "role-check:"):
         if symbol.startswith(prefix):
             return symbol[len(prefix):]
     return re.split(r"\.|->|::|\\", symbol.lstrip("@").removeprefix("#["))[-1]
@@ -109,7 +121,7 @@ _GATE_CALL_RE = re.compile(
 
 
 def looks_like_guard(symbol: str) -> bool:
-    if symbol.startswith(("deny:", "type-check:", "owner-check:")):
+    if symbol.startswith(("deny:", "type-check:", "owner-check:", "role-check:")):
         return True  # only ever produced from refusal-shaped code
     if _GATE_CALL_RE.match(symbol):
         return True
@@ -135,6 +147,19 @@ def symbol_present(text: str, symbol: str) -> bool:
         return re.search(rf"\b{re.escape(symbol[5:])}\b", text) is not None
     if symbol.startswith("type-check:"):
         return re.search(rf"\.\(\s*\*?{re.escape(symbol[11:])}\s*\)", text) is not None
+    if symbol.startswith("role-check:"):
+        value = symbol[11:]
+        if value.lower() in ROLE_FLAGS:
+            return re.search(rf"(?:\.|->){re.escape(value)}\b", text, re.I) is not None
+        v = re.escape(value)
+        # An equivalent role gate under its own name: FastAPI
+        # Depends(get_admin_user), RequireAdmin(), @admin_required, isAdmin().
+        if re.search(rf"\b(?:get|require|ensure|check|verify|is|has|must_be|only)_?{v}\w*\s*[(),\]]"
+                     rf"|\b{v}_?(?:required|only|guard|middleware)\b", text, re.I):
+            return True
+        return re.search(rf"roles?['\"]?\]?\s*(?:!==?|===?|not\s+in|in)\s*[\[(]?\s*['\"]{v}['\"]"
+                         rf"|['\"]{v}['\"]\s*(?:!==?|===?|not\s+in|in)\s*\$?\w+(?:\.|->)roles?\b",
+                         text, re.I) is not None
     if symbol.startswith("owner-check:"):
         field = re.escape(symbol[12:])
         return re.search(rf"(?:\.|->|\[['\"]){field}\b['\"]?\]?\s*(?:!==?|===?)"
@@ -184,10 +209,17 @@ def extract_guard_tokens(line: str) -> list[str]:
         tokens.append(f"type-check:{tc.group(1)}")
     for m in _OWNER_CHECK_RE.finditer(line):
         tokens.append(f"owner-check:{(m.group(1) or m.group(2)).lower()}")
+    # Role checks count only in a condition: `user.role = 'admin'` in a
+    # seeder or `role: 'admin'` in a fixture is data, not a check.
+    if _CONDITION_RE.search(line) or re.search(r"\bif\b|\?\s*[^:]+:", line):
+        for m in _ROLE_VALUE_RE.finditer(line):
+            tokens.append(f"role-check:{(m.group(1) or m.group(2)).lower()}")
+        for m in _ROLE_FLAG_RE.finditer(line):
+            tokens.append(f"role-check:{m.group(1).lower()}")
     # One construct, one token: `#[IsGranted(...)]` is not also a call to
     # IsGranted, and `createAccessDeniedException()` is not also a deny name.
     # Prefer the most specific form: attribute/decorator, then call, then deny.
-    priority = lambda t: 0 if t.startswith(("#[", "@")) else 2 if t.startswith(("deny:", "type-check:", "owner-check:")) else 1
+    priority = lambda t: 0 if t.startswith(("#[", "@")) else 2 if t.startswith(("deny:", "type-check:", "owner-check:", "role-check:")) else 1
     chosen: dict[str, str] = {}
     for t in sorted(tokens, key=priority):
         chosen.setdefault(last_segment(t), t)
