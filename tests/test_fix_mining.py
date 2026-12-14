@@ -136,7 +136,8 @@ def test_end_to_end_signature_and_candidates(repo):
 @pytest.mark.parametrize("symbol,expected", [
     ("authorization.UserCanAccessResource", True),
     ("$this->authorize", True),
-    ("Gate::denies", False),
+    ("Gate::denies", True),
+    ("gate", False),
     ("CanWrite", True),
     ("canEdit", True),
     ("Candidate", False),
@@ -229,3 +230,53 @@ def test_function_level_finds_same_named_function_missing_the_deny_branch(tmp_pa
     assert cands[0].confidence == "high"
     # CanRead was never touched by the fix and must not be reported.
     assert all(c.function != "Bot.CanRead" for c in cands)
+
+
+@pytest.mark.parametrize("src,expected", [
+    ("<?php\n#[Route(path: '/admin/user')]\n#[IsGranted('view_user')]\nfinal class UserController {}\n", "#[IsGranted('view_user')]"),
+    ("<?php\n/**\n * @IsGranted(\"ROLE_ADMIN\")\n */\nclass A {}\n", "* @IsGranted(\"ROLE_ADMIN\")"),
+    ("@PreAuthorize(\"hasRole('ADMIN')\")\n@RestController\npublic class C {}\n", "@PreAuthorize(\"hasRole('ADMIN')\")"),
+    ("[Authorize(Roles = \"Admin\")]\npublic class C : Controller {}\n", "[Authorize(Roles = \"Admin\")]"),
+    ("class V(LoginRequiredMixin, View):\n    pass\n", "LoginRequiredMixin"),
+    ("class V(APIView):\n    permission_classes = [IsAdminUser]\n", "permission_classes = ["),
+    ("class V(APIView):\n    permission_classes = [AllowAny]\n", None),
+    ("<?php\n#[Route(path: '/x')]\nclass Open {}\n", None),
+    ("<?php\nuse Foo;\n#[IsGranted('x')]\nfunction f() {}\nclass Later {}\n", None),
+])
+def test_class_level_guard(src, expected):
+    from regression_hunter.consensus import class_level_guard
+    assert class_level_guard(src) == expected
+
+
+@pytest.mark.parametrize("line,token", [
+    ("if target_message.user_id != user.id:", "owner-check:user_id"),
+    ("if ($doc->owner_id !== $user->id) {", "owner-check:owner_id"),
+    ("if item.UserID != u.ID {", "owner-check:userid"),
+    ("if user.id != chat.user_id:", "owner-check:user_id"),
+])
+def test_ownership_comparison_is_a_guard(line, token):
+    from regression_hunter.gitfix import extract_guard_tokens, symbol_present
+    assert token in extract_guard_tokens(line)
+    assert symbol_present("    if x.user_id != user.id:\n" if "user_id" in token else line, token)
+
+
+@pytest.mark.parametrize("name,expected", [
+    ("has_folder_write_access", True), ("user_can_edit", True), ("check_chat_access", True),
+    ("is_admin", True), ("verify_owner", True),
+    ("get_permissions", False), ("list_access_grants", False), ("update_user_role", False),
+])
+def test_snake_case_guard_names(name, expected):
+    from regression_hunter.gitfix import looks_like_guard
+    assert looks_like_guard(name) is expected
+
+
+@pytest.mark.parametrize("src,expected", [
+    ('g.POST("public_key", GetPublicKey)', False),
+    ('r.POST("templates/quick_config/analyze", AnalyzeQuickConfig)\nr.GET("x", List)', False),
+    ('r.DELETE("notifications/:id", Destroy)', True),
+    ('r.GET("analytic", Analytic)', False),
+    ("Route::post('labels', [LabelsController::class, 'store']);", True),
+])
+def test_route_table_mutation_detection(src, expected):
+    from regression_hunter.consensus import registers_mutation
+    assert registers_mutation(src) is expected

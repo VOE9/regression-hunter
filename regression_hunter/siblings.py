@@ -226,7 +226,10 @@ def _function_candidates(sig: FixSignature, repo_root: Path) -> tuple[list[Candi
                     f"The fix for {sig.advisory.ghsa_id} (commit {commit[:12]}) added "
                     f"{', '.join(f'`{s}`' for s in guards)} inside `{func}` in `{origin.name}`. "
                     f"{who} in this file lacks {', '.join(f'`{m}`' for m in v.missing)}; "
-                    f"{v.holders} of {v.total} `{func}` definitions in this directory have it."
+                    f"{v.holders} of {v.total} `{func}` definitions in this directory have it. "
+                    f"Body similarity to the fixed `{func}`: {v.similarity:.2f}."
+                    + (f" It does call {', '.join(f'`{o}`' for o in v.other_guards[:3])}, which may be "
+                       "an equivalent check (downgraded)." if v.other_guards else "")
                 ),
                 peers_with_guard=v.holders,
                 peer_total=v.total,
@@ -279,6 +282,9 @@ def _consensus_candidates(sig: FixSignature, repo_root: Path) -> list[Candidate]
                     f"`{v.best_guard}` is used by {v.peers_with_guard} of {v.peer_total} files in this directory. "
                     f"Call-profile similarity to the fixed file: {v.similarity:.2f}; {shape_note}."
                 )
+                if v.covered_by:
+                    rationale += (f" Downgraded: the class declares `{v.covered_by}`, which may already "
+                                  "protect every action in it; confirm it covers this case.")
             out.append(Candidate(
                 file_path=rel,
                 origin_advisory=sig.advisory,

@@ -105,8 +105,27 @@ partly handled:
 - **Text-only "high" leads** (Kimai: 59 from the 0.1 heuristic). Handled:
   text-derived leads are capped at `medium`.
 - **Class-level guards** (Kimai: `#[IsGranted]` on the controller class
-  protects every action, so a controller lacking a per-action check is
-  fine). Not handled yet.
+  protects every action). Handled: a peer whose class declares an
+  attribute/annotation guard (`#[IsGranted]`, `@PreAuthorize`, `[Authorize]`,
+  DRF `permission_classes`, Django auth mixins, Laravel constructor
+  middleware) is downgraded to `low`.
+- **Same name, different job** (Snipe-IT: `storeLicense` on a kit controller
+  and on a checkout-request controller). Handled: function-level `high`
+  needs body similarity ≥ 0.20 to the fixed function.
+- **Equivalent checks under another name** (Snipe-IT: `Gate::allows('view')`
+  where the fix used `$this->authorize`; a one-line action whose helper does
+  the check). Handled: the function and the local methods it calls are
+  searched for any recognised guard, and a hit downgrades the lead.
+- **POST routes that only read** (nginx-ui: `POST public_key -> GetPublicKey`).
+  Handled: a route table whose mutating-verb routes all point at
+  `Get*/Preview*/Analyze*...` handlers counts as read-only.
+
+Second round (2026-12-15), six projects, 58 advisories: after these changes
+the tool reports 2 `high` leads (one file, two advisories sharing a fix),
+down from 14, and the Portainer validation is unchanged. No `high` lead in
+this round was a vulnerability; the remaining one is a low-impact hardening
+gap. That is the expected outcome on heavily audited projects, and the
+precision numbers, not a find, are what this round measured.
 - **Collection endpoints** (Portainer `list`): handled by requiring a twin.
 
 ## Why "candidates for review," never "findings"

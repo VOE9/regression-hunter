@@ -34,6 +34,14 @@ _DENY_IDENT_RE = re.compile(
 )
 # Go type assertion used as a deny condition: `if _, is := a.(*LinkSharing); is {`
 _GO_TYPE_CHECK_RE = re.compile(r"^\s*(?:if|case)\b.*?\.\(\s*\*?([A-Z]\w*)\s*\)")
+# Ownership comparisons: `message.user_id != user.id`, `$doc->owner_id !== $user->id`,
+# `x.UserID != u.ID`. The token names the field, e.g. `owner-check:user_id`.
+OWNER_FIELDS = r"(?:user_?id|owner_?id|author_?id|creator_?id|created_?by|owner|user)"
+_OWNER_CHECK_RE = re.compile(
+    rf"(?:\.|->)({OWNER_FIELDS})\s*(?:!==?|===?)\s*\$?\w+(?:\.|->)(?:id|ID|Id|get_?[Ii]d\(\))\b"
+    rf"|\$?\w+(?:\.|->)(?:id|ID|Id)\s*(?:!==?|===?)\s*\$?\w+(?:\.|->)({OWNER_FIELDS})\b",
+    re.I,
+)
 
 # Hunk header function context: git's own language drivers are enabled via
 # a temporary attributes file so PHP/Python/Java methods (indented, which
@@ -78,22 +86,45 @@ _REQUIRE_PREFIX_RE = re.compile(r"^(?:[Rr]equire|[Ee]nsure|[Mm]ust)(?:[A-Z_])")
 
 
 def last_segment(symbol: str) -> str:
-    for prefix in ("deny:", "type-check:"):
+    for prefix in ("deny:", "type-check:", "owner-check:"):
         if symbol.startswith(prefix):
             return symbol[len(prefix):]
     return re.split(r"\.|->|::|\\", symbol.lstrip("@").removeprefix("#["))[-1]
 
 
+# snake_case accessors that contain a keyword but only fetch data.
+_SNAKE_NOT_GUARD_RE = re.compile(r"^(?:get|list|load|fetch|set|update|create|delete|filter|build|serialize)_", re.I)
+# has_folder_write_access, user_can_edit, check_chat_access, verify_owner...
+_SNAKE_GUARD_RE = re.compile(
+    r"^(?:has|can|user_can|check|verify|ensure|assert|require|validate)_\w*"
+    r"(?:access|permission|owner|ownership|role|admin|member|write|read|edit|delete|allowed)\w*$"
+)
+
+
+# Gate::allows, Gate::denies, $user->can, request.user.has_perm ...
+_GATE_CALL_RE = re.compile(
+    r"^(?:Gate::|\$?\w*user\w*(?:->|\.))(?:allows|denies|check|inspect|any|none|can|cannot|cant|has_perm|has_perms)$",
+    re.I,
+)
+
+
 def looks_like_guard(symbol: str) -> bool:
-    if symbol.startswith(("deny:", "type-check:")):
+    if symbol.startswith(("deny:", "type-check:", "owner-check:")):
         return True  # only ever produced from refusal-shaped code
-    name = last_segment(symbol)
-    lowered = name.lower()
-    if lowered in GUARD_STOPLIST:
-        return False
-    if _CAN_PREFIX_RE.match(name) or _REQUIRE_PREFIX_RE.match(name):
+    if _GATE_CALL_RE.match(symbol):
         return True
-    return any(kw in lowered for kw in GUARD_KEYWORDS)
+    name = last_segment(symbol)
+    # snake_case names (has_folder_write_access, is_admin) match the same
+    # vocabulary as camelCase ones once the underscores are gone.
+    lowered = name.lower().replace("_", "")
+    if lowered in GUARD_STOPLIST or _SNAKE_NOT_GUARD_RE.match(name):
+        return False
+    if _CAN_PREFIX_RE.match(name) or _REQUIRE_PREFIX_RE.match(name) or _SNAKE_GUARD_RE.match(name):
+        return True
+    # Short keywords (acl, rbac) must be a whole word of the name, or
+    # `_metadata_clause` ("metad-acl-ause") reads as an ACL check.
+    words = {w.lower() for w in re.findall(r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])", name)}
+    return any((kw in words) if len(kw) <= 4 else (kw.replace("_", "") in lowered) for kw in GUARD_KEYWORDS)
 
 
 def symbol_present(text: str, symbol: str) -> bool:
@@ -104,6 +135,10 @@ def symbol_present(text: str, symbol: str) -> bool:
         return re.search(rf"\b{re.escape(symbol[5:])}\b", text) is not None
     if symbol.startswith("type-check:"):
         return re.search(rf"\.\(\s*\*?{re.escape(symbol[11:])}\s*\)", text) is not None
+    if symbol.startswith("owner-check:"):
+        field = re.escape(symbol[12:])
+        return re.search(rf"(?:\.|->|\[['\"]){field}\b['\"]?\]?\s*(?:!==?|===?)"
+                         rf"|(?:!==?|===?)\s*\$?\w+(?:\.|->){field}\b", text, re.I) is not None
     name = re.escape(last_segment(symbol))
     if symbol.startswith("@"):
         return re.search(rf"@[\w.]*\b{name}\b", text) is not None
@@ -131,6 +166,9 @@ def extract_symbols(line: str) -> list[str]:
     return symbols
 
 
+_DEFINITION_RE = re.compile(r"\b(?:def|func|function|fn|sub)\s+(?:\([^)]*\)\s*)?(\w+)\s*\(")
+
+
 def extract_guard_tokens(line: str) -> list[str]:
     """Calls and decorators, plus refusal identifiers and Go type-assertion
     conditions. Comments are skipped: a fix explaining a check in prose is
@@ -138,15 +176,18 @@ def extract_guard_tokens(line: str) -> list[str]:
     stripped = line.strip()
     if stripped.startswith(("//", "#", "*", "/*")) and not stripped.startswith("#["):
         return []
-    tokens = extract_symbols(line)
+    defined = set(_DEFINITION_RE.findall(line))
+    tokens = [t for t in extract_symbols(line) if last_segment(t) not in defined]
     tokens += [f"deny:{m.group(1)}" for m in _DENY_IDENT_RE.finditer(line)]
     tc = _GO_TYPE_CHECK_RE.match(line)
     if tc:
         tokens.append(f"type-check:{tc.group(1)}")
+    for m in _OWNER_CHECK_RE.finditer(line):
+        tokens.append(f"owner-check:{(m.group(1) or m.group(2)).lower()}")
     # One construct, one token: `#[IsGranted(...)]` is not also a call to
     # IsGranted, and `createAccessDeniedException()` is not also a deny name.
     # Prefer the most specific form: attribute/decorator, then call, then deny.
-    priority = lambda t: 0 if t.startswith(("#[", "@")) else 2 if t.startswith(("deny:", "type-check:")) else 1
+    priority = lambda t: 0 if t.startswith(("#[", "@")) else 2 if t.startswith(("deny:", "type-check:", "owner-check:")) else 1
     chosen: dict[str, str] = {}
     for t in sorted(tokens, key=priority):
         chosen.setdefault(last_segment(t), t)

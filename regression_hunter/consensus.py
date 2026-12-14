@@ -19,7 +19,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from .gitfix import extract_symbols, is_test_path, last_segment, symbol_present
+from .gitfix import extract_guard_tokens, extract_symbols, is_test_path, last_segment, looks_like_guard, symbol_present
 
 _GO_RECEIVER_RE = re.compile(r"^func\s+\(\s*\w+\s+\*?([A-Za-z_]\w*)\s*\)", re.MULTILINE)
 _EXTENDS_RE = re.compile(r"\bclass\s+\w+[^{\n]*?\bextends\s+([\w\\.]+)")
@@ -90,6 +90,44 @@ class PeerVerdict:
     score: float
     confidence: str
     best_guard: str = ""
+    covered_by: str | None = None  # a class-wide guard that may make the per-unit one unnecessary
+
+
+# Guards declared once for a whole class apply to every action in it, so a
+# controller without the per-action check the fix added may still be safe.
+# Validated on Kimai: UserController/TeamController carry
+# #[IsGranted('view_user')] on the class and were false positives.
+_CLASS_DECL_RE = re.compile(r"^\s*(?:(?:export|public|final|abstract|sealed|internal|open|data|readonly|default)\s+)*class\s+\w+", re.M)
+_CLASS_ANNOTATION_RE = re.compile(
+    r"^\s*(?:#\[\s*(?:IsGranted|Security|Authorize|Can)\b"                     # PHP attributes
+    r"|\*?\s*@(?:IsGranted|Security)\b"                                       # PHP docblock annotations
+    r"|@(?:PreAuthorize|Secured|RolesAllowed|PermitAll|UseGuards|Roles|Authorized|login_required|permission_required)\b"
+    r"|@method_decorator\(\s*(?:login_required|permission_required|staff_member_required|user_passes_test)"
+    r"|\[\s*Authorize\b)"                                                        # C#
+)
+_CLASS_BODY_GUARD_RE = re.compile(
+    r"\$this->middleware\(\s*['\"](?:auth|can:|role:|permission:|verified)"   # Laravel constructor middleware
+    r"|\$this->authorizeResource\("
+    r"|permission_classes\s*=\s*[\[(](?!\s*(?:AllowAny|permissions\.AllowAny)\b)"  # DRF
+    r"|\b(?:LoginRequiredMixin|PermissionRequiredMixin|UserPassesTestMixin|AccessMixin)\b"
+)
+
+
+def class_level_guard(text: str) -> str | None:
+    """The class-wide access control in `text`, if any, as a short label."""
+    for m in _CLASS_DECL_RE.finditer(text):
+        before = text[:m.start()].splitlines()[-12:]
+        for line in reversed(before):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            hit = _CLASS_ANNOTATION_RE.match(line)
+            if hit:
+                return stripped[:60]
+            if not stripped.startswith(("#[", "@", "[", "*", "/*", "*/", "//")):
+                break  # reached code that is not part of the class's preamble
+    body = _CLASS_BODY_GUARD_RE.search(text)
+    return body.group(0)[:60] if body else None
 
 
 def _read(path: Path) -> str:
@@ -176,6 +214,34 @@ class FunctionVerdict:
     total: int
     score: float
     confidence: str
+    similarity: float = 0.0
+    other_guards: list[str] | None = None  # different checks found in (or one call below) the function
+
+
+# Same-named functions are twins only if they also do similar work: Snipe-IT's
+# PredefinedKitsController::storeLicense (attach a licence to a kit) and
+# CheckoutRequest::storeLicense (request a licence) share a name and nothing else.
+FUNCTION_TWIN_SIMILARITY = 0.20
+_LOCAL_CALL_RE = re.compile(r"(?:\$this->|\bself\.|\bthis\.)(\w+)\s*\(")
+
+
+def _with_local_helpers(text: str, body: str, suffix: str) -> str:
+    """`body` plus the bodies of methods it calls on its own object, one
+    level deep: a one-line action that delegates to `$this->createRequestFor()`
+    is checked together with that helper."""
+    extra = []
+    for name in dict.fromkeys(_LOCAL_CALL_RE.findall(body)):
+        extra += [b for _, b in function_bodies(text, name, suffix)]
+    return "\n".join([body] + extra)
+
+
+def _guard_calls(body: str) -> set[str]:
+    found: set[str] = set()
+    for line in body.splitlines():
+        for t in extract_guard_tokens(line):
+            if looks_like_guard(t):
+                found.add(t)
+    return found
 
 
 def assess_function_peers(origin: Path, function: str, guards: list[str]) -> list[FunctionVerdict]:
@@ -194,20 +260,34 @@ def assess_function_peers(origin: Path, function: str, guards: list[str]) -> lis
         return []
     holders = {g: sum(1 for _, _, b in bodies if symbol_present(b, g)) for g in guards}
     total = len(bodies)
+    guard_names = {last_segment(g) for g in guards}
+    reference = [b for f, _, b in bodies if f == origin and any(symbol_present(b, g) for g in guards)]
+    reference_calls = set().union(*(call_profile(b) for b in reference)) - guard_names if reference else set()
+    texts = {f: _read(f) for f in {f for f, _, _ in bodies}}
     verdicts: list[FunctionVerdict] = []
     for f, owner, body in bodies:
         if f == origin:
             continue  # the fixed file itself is the reference, never a candidate
-        missing = [g for g in guards if not symbol_present(body, g)]
+        expanded = _with_local_helpers(texts[f], body, suffix)
+        missing = [g for g in guards if not symbol_present(expanded, g)]
         if not missing:
             continue
+        similarity = jaccard(reference_calls, call_profile(body) - guard_names)
+        others = sorted(g for g in _guard_calls(expanded) if last_segment(g) not in guard_names)
         best = max(holders[g] for g in missing)
         consensus = best / max(total - 1, 1)
         missing_fraction = len(missing) / len(guards)
         score = 0.55 * min(consensus, 1.0) + 0.45 * missing_fraction
         confidence = "high" if consensus >= 0.6 and missing_fraction >= 0.5 else (
             "medium" if consensus >= 0.25 else "low")
-        verdicts.append(FunctionVerdict(f, function, owner, missing, best, total, score, confidence))
+        if confidence == "high" and similarity < FUNCTION_TWIN_SIMILARITY:
+            confidence = "medium"
+        if others:
+            # A different check is there; it may well be equivalent.
+            confidence = {"high": "medium", "medium": "low"}.get(confidence, "low")
+            score *= 0.6
+        verdicts.append(FunctionVerdict(f, function, owner, missing, best, total, score, confidence,
+                                        similarity, others or None))
     verdicts.sort(key=lambda v: -v.score)
     return verdicts
 
@@ -223,6 +303,26 @@ _MUTATING_ROUTE_RE = re.compile(
     r"Route::(?:post|put|patch|delete|resource|apiResource)\s*\(|"
     r"methods\s*=\s*\[[^\]]*(?:POST|PUT|PATCH|DELETE)"
 )
+
+
+# A POST route whose handler is named GetX/PreviewX/AnalyzeX is a read that
+# takes a body (nginx-ui: POST crypto/public_key -> GetPublicKey).
+_ROUTE_CALL_RE = re.compile(r"\.(POST|PUT|PATCH|DELETE|post|put|patch|delete)\s*\(([^\n]*)\)")
+_READ_HANDLER_RE = re.compile(
+    r"^(?:get|list|show|index|view|read|fetch|preview|analy[sz]e|search|query|test|check|validate|"
+    r"format|build|tokeni[sz]e|render|export|download|count|stat|recommend)", re.I)
+
+
+def registers_mutation(text: str) -> bool:
+    """Whether a route table registers at least one state-changing route."""
+    calls = _ROUTE_CALL_RE.findall(text)
+    if not calls:
+        return _MUTATING_ROUTE_RE.search(text) is not None
+    for _, args in calls:
+        handler = re.findall(r"[A-Za-z_]\w*", args.split(",")[-1])
+        if not handler or not _READ_HANDLER_RE.match(handler[-1]):
+            return True
+    return False
 
 
 def is_router_file(path: Path) -> bool:
@@ -253,7 +353,7 @@ def assess_router_peers(origin: Path, guards: list[str]) -> list[PeerVerdict]:
         # Whether a module's routes need the guard is a design question the
         # tool cannot answer, so only overwhelming consensus reaches high.
         confidence = "high" if consensus >= 0.75 and family >= 4 else "medium" if consensus >= 0.3 else "low"
-        if not _MUTATING_ROUTE_RE.search(text):
+        if not registers_mutation(text):
             # A route table that only registers reads rarely needs a guard
             # added for state-changing routes (validated on nginx-ui: all
             # four read-only routers flagged were false positives).
@@ -300,7 +400,10 @@ def assess_peers(origin: Path, guards: list[str]) -> list[PeerVerdict]:
             # needed a per-record check would rank as high on consensus alone.
             confidence = "medium"
         best_guard = max(missing, key=lambda g: holders[g])
+        covered_by = class_level_guard(text)
+        if covered_by:
+            confidence, score = "low", score * 0.3
         verdicts.append(PeerVerdict(peer, missing, best_holders, family, shape_match, similarity, score,
-                                    confidence, best_guard))
+                                    confidence, best_guard, covered_by))
     verdicts.sort(key=lambda v: -v.score)
     return verdicts
