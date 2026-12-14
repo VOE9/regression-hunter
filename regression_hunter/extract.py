@@ -100,3 +100,48 @@ def build_fix_signature(advisory: Advisory) -> FixSignature:
         # advisory examined while building this tool (vulnerable snippet shown first, fix second)
         resource_keywords=resource_keywords,
     )
+
+
+def build_signature_from_repo(advisory: Advisory, repo_root, allow_fetch: bool = True) -> FixSignature:
+    """Prefers evidence from the advisory's real fix commit(s); falls back to
+    the advisory text only when no fix commit can be read locally."""
+    from pathlib import Path
+
+    from .gitfix import find_commits_by_id, find_commits_by_version, mine_fix
+
+    text_sig = build_fix_signature(advisory)
+    repo = Path(repo_root)
+    hint = extract_file_paths(f"{advisory.summary}\n{advisory.description}")
+    shas = list(advisory.fix_commits)
+    if not shas:
+        shas = find_commits_by_id(repo, [advisory.ghsa_id, advisory.cve_id or ""])
+    if not shas and advisory.fixed_versions:
+        shas = find_commits_by_version(repo, advisory.fixed_versions, hint)
+    if not shas:
+        return text_sig
+
+    mined = mine_fix(repo, shas, allow_fetch=allow_fetch, focus_files=hint)
+    if not mined.guards:
+        # The fix exists but added no recognisable guard call (a refactor, a
+        # data-only change, or a guard named outside our vocabulary). Keep
+        # its files as origins so the report can still point at them.
+        text_sig.fix_commits_used = mined.commits
+        if not text_sig.origin_file and mined.touched_source_files:
+            text_sig.origin_file = mined.touched_source_files[0]
+        return text_sig
+
+    symbols: list[str] = []
+    for g in mined.guards:
+        if g.symbol not in symbols:
+            symbols.append(g.symbol)
+    return FixSignature(
+        advisory=advisory,
+        protective_symbols=symbols,
+        origin_file=mined.origin_files[0],
+        origin_snippet="\n".join(g.line for g in mined.guards[:10]),
+        resource_keywords=text_sig.resource_keywords,
+        source="diff",
+        origin_files=mined.origin_files,
+        guard_evidence=mined.guards,
+        fix_commits_used=mined.commits,
+    )

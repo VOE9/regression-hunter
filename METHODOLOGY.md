@@ -61,6 +61,54 @@ it:
    candidates will be false positives. This tool never claims to have
    found a vulnerability — only a place worth a human reading it.
 
+### Since 0.2: the fix commit replaces the guess
+
+Steps 2 and 3 above describe the text-only pipeline, kept as a fallback
+(`--text-only`). By default, 0.2 first reads the advisory's real fix commit:
+
+- **Locating it.** OSV.dev references (commit URLs for this repository only),
+  then `git log --grep` for the GHSA/CVE id, then the range between the fixed
+  release and the release before it. In a sample of 60 access-control
+  advisories from the GitHub Advisory Database, 49 (82%) linked a fix commit
+  on OSV. Kimai and Shopper publish none; for them the version range works.
+- **Reading guards from the diff.** Only symbols *added* by the commit, in
+  non-test source files, that were not already in the removed lines of the
+  same file. The enclosing function comes from git's own hunk headers, with
+  git's language drivers (golang, php, python, java, ...) switched on.
+- **Scoring peers** (`consensus.py`). File level:
+  `0.40·min(similarity/0.5, 1) + 0.35·consensus + 0.25·missing_fraction`,
+  halved when the handler shape differs, and capped at `medium` unless the
+  call-profile similarity to the fixed file is at least 0.30 (`TWIN_SIMILARITY`).
+  Function level: `0.55·consensus + 0.45·missing_fraction`; `high` needs
+  consensus ≥ 0.6. Route tables: `0.65·consensus + 0.35·missing_fraction`;
+  `high` needs consensus ≥ 0.75 across ≥ 4 tables, and a table registering
+  no state-changing route is downgraded to `low`.
+
+These weights are heuristics, calibrated on the cases below, not fitted on
+a labelled dataset. Treat the score as a reading order.
+
+### Validation (2026-12-14)
+
+| Case | Input | Result |
+| --- | --- | --- |
+| Portainer 2.45.4 (vulnerable to GHSA-6r22-33xp-p9xp) | `--ghsa GHSA-cqpq-2fgr-8mvc` only | Fix commit `97c8553e2062` found by version range; `customtemplate_git_fetch.go` is the only `high` (0.89) |
+| Portainer 2.45.5 (fixed) | same | no `high` candidate; `customtemplate_git_fetch.go` drops to `medium` (0.43) |
+| Synthetic Go package (tests) | fix adds a link-share deny branch to 3 of 4 `CanUpdate` | the 4th, `Bot.CanUpdate`, is `high`; untouched `CanRead` not reported |
+
+On four real projects with many access-control advisories (Vikunja, Kimai,
+Shopper, nginx-ui; 37 advisories), the fix commit could be read for 20.
+Manual triage of every `high` lead found these false-positive classes, now
+partly handled:
+
+- **Read-only route tables** (nginx-ui: four routers registering only GETs
+  flagged for a step-up middleware). Handled: downgraded to `low`.
+- **Text-only "high" leads** (Kimai: 59 from the 0.1 heuristic). Handled:
+  text-derived leads are capped at `medium`.
+- **Class-level guards** (Kimai: `#[IsGranted]` on the controller class
+  protects every action, so a controller lacking a per-action check is
+  fine). Not handled yet.
+- **Collection endpoints** (Portainer `list`): handled by requiring a twin.
+
 ## Why "candidates for review," never "findings"
 
 The bug bounty and open-source security community has a documented,
@@ -77,8 +125,12 @@ a human task, on purpose.
 
 ## Known limitations (read before trusting a "0 candidates" result)
 
-- **Advisory text quality varies.** Extraction depends entirely on the
-  advisory being well-written with a clear vulnerable/fixed code pair.
+- **A fix that adds no recognisable guard is invisible.** If the fix
+  narrows a query, changes a data filter, or calls a check whose name is
+  outside the vocabulary in `gitfix.py`, there is nothing to compare peers
+  against, and the tool falls back to the advisory text.
+- **Advisory text quality varies** (text fallback only). Extraction depends
+  on the advisory being well-written with a clear vulnerable/fixed code pair.
   Terse advisories, or ones that describe a fix only in prose, yield a
   `FixSignature` with no protective symbols — and, correctly, no
   candidates. That is a limit of this tool, not evidence the project has

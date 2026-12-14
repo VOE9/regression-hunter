@@ -4,9 +4,9 @@ from __future__ import annotations
 from .models import Candidate, FixSignature
 
 CONFIDENCE_LABEL = {
-    "high": "High — same directory as the fix, zero protective symbols present",
-    "medium": "Medium — same directory, partially protected, or fewer keyword matches",
-    "low": "Low — repo-wide keyword match only, weakest signal",
+    "high": "High",
+    "medium": "Medium — from advisory text only: same directory as the named file, none of its symbols present",
+    "low": "Low — from advisory text only: partially protected, or a repo-wide keyword match",
 }
 
 
@@ -44,16 +44,29 @@ def render_report(signatures_and_candidates: list[tuple[FixSignature, list[Candi
             lines.append(f"- **CWE:** {', '.join(adv.cwe_ids)}")
         if adv.html_url:
             lines.append(f"- **Advisory:** {adv.html_url}")
-        if sig.origin_file:
-            lines.append(f"- **Fixed file (per advisory text):** `{sig.origin_file}`")
-        if sig.protective_symbols:
-            lines.append(f"- **Extracted protective symbol(s):** {', '.join(f'`{s}`' for s in sig.protective_symbols)}")
+        if sig.source == "diff":
+            lines.append(f"- **Fix commit(s):** {', '.join(f'`{c[:12]}`' for c in sig.fix_commits_used)}")
+            lines.append(f"- **Files the fix guarded:** {', '.join(f'`{f}`' for f in sig.origin_files)}")
+            lines.append("- **Guards the fix added** (from the commit diff):")
+            for g in sig.guard_evidence[:8]:
+                lines.append(f"  - `{g.symbol}` in `{g.file_path}`: `{g.line}`")
+        else:
+            if sig.origin_file:
+                lines.append(f"- **Fixed file (per advisory text):** `{sig.origin_file}`")
+            if sig.protective_symbols:
+                lines.append(f"- **Extracted protective symbol(s):** {', '.join(f'`{s}`' for s in sig.protective_symbols)}")
         lines.append("")
 
         for cand in candidates:
             lines.append(f"### Candidate: `{cand.file_path}`")
             lines.append("")
-            lines.append(f"**Confidence:** {CONFIDENCE_LABEL.get(cand.confidence, cand.confidence)}")
+            if sig.source == "diff":
+                lines.append(
+                    f"**Confidence:** {cand.confidence} (score {cand.score:.2f}; "
+                    f"{cand.peers_with_guard}/{cand.peer_total} files in this directory use the guard)"
+                )
+            else:
+                lines.append(f"**Confidence:** {CONFIDENCE_LABEL.get(cand.confidence, cand.confidence)}")
             lines.append("")
             lines.append(cand.rationale)
             lines.append("")

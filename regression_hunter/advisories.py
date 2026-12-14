@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import os
 import time
+from dataclasses import asdict
 
 import requests
 
+from . import cache
 from .models import Advisory
 
 API_ROOT = "https://api.github.com"
@@ -35,7 +37,29 @@ def _get_with_retries(url: str, params: dict, attempts: int = 3) -> requests.Res
     raise last_error  # type: ignore[misc]
 
 
-def fetch_advisories(owner: str, repo: str, per_page: int = 100) -> list[Advisory]:
+def fetch_advisories(owner: str, repo: str, per_page: int = 100, offline: bool = False) -> list[Advisory]:
+    """Every published advisory for owner/repo, served from the on-disk
+    cache when fresh (or always, with offline=True). When the API refuses
+    because of the rate limit, a stale cached copy is used rather than
+    failing the run."""
+    key = f"{owner}/{repo}".lower()
+    cached = cache.load("ghsa-list", key, ttl=None if offline else cache.DEFAULT_TTL_SECONDS)
+    if cached is not None:
+        return [Advisory(**item) for item in cached]
+    if offline:
+        raise RuntimeError(f"no cached advisories for {owner}/{repo}; run once online first")
+    try:
+        advisories = _fetch_advisories_live(owner, repo, per_page)
+    except RuntimeError:
+        stale = cache.load("ghsa-list", key, ttl=None)
+        if stale is None:
+            raise
+        return [Advisory(**item) for item in stale]
+    cache.store("ghsa-list", key, [asdict(a) for a in advisories])
+    return advisories
+
+
+def _fetch_advisories_live(owner: str, repo: str, per_page: int = 100) -> list[Advisory]:
     """Fetches every published security advisory for owner/repo.
 
     Uses the unauthenticated GitHub API by default (60 requests/hour limit);

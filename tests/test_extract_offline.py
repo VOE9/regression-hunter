@@ -52,15 +52,11 @@ advisory = Advisory(
     severity="medium",
 )
 
-sig = build_fix_signature(advisory)
-
-print("origin_file:", sig.origin_file)
-print("protective_symbols:", sig.protective_symbols)
-print("resource_keywords:", sig.resource_keywords)
-
-assert sig.origin_file == "api/http/handler/customtemplates/customtemplate_file.go", sig.origin_file
-assert "userCanEditTemplate" in sig.protective_symbols, sig.protective_symbols
-assert "authorization.UserCanAccessResource" in sig.protective_symbols, sig.protective_symbols
-assert "httperror.Forbidden" in sig.protective_symbols, sig.protective_symbols
-assert "template" in sig.resource_keywords, sig.resource_keywords
-print("\nALL ASSERTIONS PASSED")
+def test_text_extraction_from_real_advisory():
+    sig = build_fix_signature(advisory)
+    assert sig.origin_file == "api/http/handler/customtemplates/customtemplate_file.go", sig.origin_file
+    assert "userCanEditTemplate" in sig.protective_symbols, sig.protective_symbols
+    assert "authorization.UserCanAccessResource" in sig.protective_symbols, sig.protective_symbols
+    assert "httperror.Forbidden" in sig.protective_symbols, sig.protective_symbols
+    assert "template" in sig.resource_keywords, sig.resource_keywords
+    assert sig.source == "text"

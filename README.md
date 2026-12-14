@@ -36,22 +36,75 @@ pip install -r requirements.txt
 
 Optional: set `GITHUB_TOKEN` to raise the GitHub API rate limit from
 60/hour to 5000/hour — matters for repositories with dozens of advisories.
+Advisory data is cached under `~/.cache/regression-hunter` (override with
+`REGRESSION_HUNTER_CACHE`), so re-runs cost no requests.
+
+## How it reads a fix (0.2)
+
+Earlier versions guessed the fix from the advisory's prose. Version 0.2
+reads **the fix itself**:
+
+1. **Find the fix commit.** In order: commit links in the advisory's OSV.dev
+   record (no token needed; most GitHub advisories have one), commits whose
+   message names the GHSA/CVE id, and finally the commits between the
+   release that fixed the advisory and the release before it, restricted to
+   the files the advisory names (or, without names, to commits whose message
+   reads like a security change). Release commits that bundle many fixes are
+   read only in the files the advisory names.
+2. **Read the guards it added**, from `git show`: access-check calls
+   (`UserCanAccessResource`, `isGranted`, `CanUpdate`, `RequireAdmin`...),
+   decorators and PHP attributes (`@login_required`, `#[IsGranted]`),
+   refusal identifiers (`ErrGenericForbidden`, `AccessDeniedException`) and
+   Go type-assertion deny branches (`a.(*LinkSharing)`), together with the
+   function each was added in.
+3. **Compare against peers**, at the finest level available:
+   - *Function level*: every same-named function in the package (the fix
+     rejected link shares in `Team.CanUpdate`; does `Bot.CanUpdate`?).
+   - *File level*: handlers in the same directory, scored by **peer
+     consensus** (how many already use the guard), **handler shape** (same Go
+     receiver / base class / decorator family) and **twin similarity** (does
+     the file do the same work as the fixed one). `high` requires a twin.
+   - *Route-table level*: when the fix guarded a `router.go`/`urls.py`/
+     `routes.php`, the route tables of sibling modules; tables that register
+     only reads are downgraded.
+4. Fall back to the advisory text only when no fix commit can be read, and
+   cap those leads at `medium`.
+
+Validated on the case this tool was built from: on Portainer 2.45.4 (before
+the sibling was fixed), given only `GHSA-cqpq-2fgr-8mvc`, it locates the fix
+commit by version range and ranks `customtemplate_git_fetch.go` as the only
+`high` candidate (score 0.89). On 2.45.5 (after the fix) it reports no `high`
+candidate. See METHODOLOGY.md for the numbers and known false-positive classes.
 
 ## Usage
 
 ```bash
 # You choose what to clone and where — this tool never clones for you.
-git clone https://github.com/<owner>/<repo>.git /path/to/clone
+# A blobless clone keeps history (needed to find fixes by version) small:
+git clone --filter=blob:none https://github.com/<owner>/<repo>.git /path/to/clone
 
 python3 -m regression_hunter <owner>/<repo> --clone-path /path/to/clone
+
+# Specific advisories only, via OSV.dev: no GitHub API call at all
+python3 -m regression_hunter <owner>/<repo> --clone-path /path/to/clone \
+    --ghsa GHSA-xxxx-xxxx-xxxx --ghsa GHSA-yyyy-yyyy-yyyy
+
+# SARIF for GitHub code scanning / VS Code SARIF viewer, or JSON for scripts
+python3 -m regression_hunter <owner>/<repo> --clone-path /path/to/clone --format sarif --out rh.sarif
 ```
 
 Options:
 
 ```
+--ghsa GHSA-ID                               analyse only these advisories (repeatable), read from OSV.dev
 --min-severity {critical,high,medium,low}   only consider advisories at or above this severity
 --limit N                                    process at most N advisories (default 20, most severe/recent first)
---out FILE                                   write the Markdown report to FILE instead of stdout
+--min-confidence {high,medium,low}           hide candidates below this confidence
+--format {md,json,sarif}                     report format (default md)
+--out FILE                                   write the report to FILE instead of stdout
+--text-only                                  ignore fix commits; use only the advisory text (0.1 behaviour)
+--no-fetch                                   never fetch a missing fix commit from origin
+--offline                                    use only cached advisory data; no network
 ```
 
 ## Worked example

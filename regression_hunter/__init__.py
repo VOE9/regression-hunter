@@ -8,4 +8,4 @@ researcher to manually review. See README.md for the methodology and its
 grounding in published research on incomplete security fixes.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

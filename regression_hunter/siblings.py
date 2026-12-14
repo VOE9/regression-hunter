@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from .consensus import assess_function_peers, assess_peers, assess_router_peers, is_router_file
 from .models import Candidate, FixSignature
 
 SOURCE_EXTENSIONS = {
@@ -44,7 +45,7 @@ NON_HANDLER_BASENAMES = {
 
 
 def _is_test_file(path: Path) -> bool:
-    lowered = str(path).lower()
+    lowered = path.as_posix().lower()
     return any(marker in lowered for marker in TEST_FILE_MARKERS)
 
 
@@ -65,7 +66,7 @@ def _same_directory_candidates(sig: FixSignature, origin_path: Path, repo_root: 
     for sibling in sorted(directory.iterdir()):
         if sibling == origin_path or not sibling.is_file():
             continue
-        if sibling.suffix not in SOURCE_EXTENSIONS or _is_test_file(sibling) or _is_non_handler_file(sibling):
+        if sibling.suffix not in SOURCE_EXTENSIONS or _is_test_file(Path(sibling.name)) or _is_non_handler_file(sibling):
             continue
 
         try:
@@ -81,7 +82,10 @@ def _same_directory_candidates(sig: FixSignature, origin_path: Path, repo_root: 
             continue  # this sibling has every protective symbol the fix introduced
 
         all_missing = len(missing) == len(sig.protective_symbols)
-        confidence = "high" if all_missing else "medium"
+        # Text-derived signatures carry no evidence from the fix itself, so
+        # they are capped at medium: "high" is reserved for leads backed by
+        # the real fix commit and its peers.
+        confidence = "medium" if all_missing else "low"
         rationale = (
             f"Same directory as the fixed file ({origin_path.name}). "
             f"{'None' if all_missing else f'{len(missing)}/{len(sig.protective_symbols)}'} "
@@ -90,7 +94,7 @@ def _same_directory_candidates(sig: FixSignature, origin_path: Path, repo_root: 
         )
         candidates.append(
             Candidate(
-                file_path=str(sibling.relative_to(repo_root)),
+                file_path=sibling.relative_to(repo_root).as_posix(),
                 origin_advisory=sig.advisory,
                 matched_resource_keywords=[],
                 missing_symbols=missing,
@@ -115,10 +119,13 @@ def _repo_wide_keyword_candidates(
             break
         if not path.is_file() or path.suffix not in SOURCE_EXTENSIONS:
             continue
-        if any(part in EXCLUDED_DIR_NAMES for part in path.parts):
+        # Judge only the path inside the clone: a "build" or "tests" folder
+        # above the clone must not exclude the whole repository.
+        rel_path = path.relative_to(repo_root)
+        if any(part in EXCLUDED_DIR_NAMES for part in rel_path.parts):
             continue
-        rel = str(path.relative_to(repo_root))
-        if rel in exclude or _is_test_file(path) or _is_non_handler_file(path):
+        rel = rel_path.as_posix()
+        if rel in exclude or _is_test_file(Path("/" + rel)) or _is_non_handler_file(path):
             continue
 
         lowered_path = rel.lower()
@@ -158,20 +165,131 @@ def _repo_wide_keyword_candidates(
 
 def find_candidates(sig: FixSignature, repo_root: Path) -> list[Candidate]:
     candidates: list[Candidate] = []
+    origins = sig.all_origin_files()
 
-    if sig.origin_file:
+    if sig.source == "diff":
+        candidates.extend(_consensus_candidates(sig, repo_root))
+    elif sig.origin_file:
         origin_path = repo_root / sig.origin_file
         if origin_path.exists():
             candidates.extend(_same_directory_candidates(sig, origin_path, repo_root))
 
-    # The origin file is the one the advisory says WAS fixed — it must never
-    # be flagged as a candidate for its own regression, however the two
-    # search passes above characterize it.
-    exclude = {c.file_path for c in candidates}
-    if sig.origin_file:
-        exclude.add(sig.origin_file)
+    # A file the fix itself changed must never be flagged as a candidate for
+    # its own regression, however the passes above characterize it.
+    exclude = {c.file_path for c in candidates} | set(origins)
+    candidates = [c for c in candidates if c.file_path not in set(origins)]
     candidates.extend(_repo_wide_keyword_candidates(sig, repo_root, exclude=exclude))
 
     order = {"high": 0, "medium": 1, "low": 2}
-    candidates.sort(key=lambda c: order.get(c.confidence, 3))
+    candidates.sort(key=lambda c: (order.get(c.confidence, 3), -c.score))
     return candidates
+
+
+def _function_candidates(sig: FixSignature, repo_root: Path) -> tuple[list[Candidate], set[tuple[str, str]]]:
+    """Same-named functions next to each function the fix guarded.
+
+    Returns the candidates and the (origin file, guard) pairs they covered,
+    so the file-level pass does not repeat them."""
+    out: list[Candidate] = []
+    covered: set[tuple[str, str]] = set()
+    groups: dict[tuple[str, str], list[str]] = {}
+    commits: dict[tuple[str, str], str] = {}
+    for g in sig.guard_evidence:
+        if g.function:
+            key = (g.file_path, g.function)
+            groups.setdefault(key, [])
+            if g.symbol not in groups[key]:
+                groups[key].append(g.symbol)
+            commits.setdefault(key, g.commit)
+    origins = set(sig.origin_files)
+    for (origin_rel, func), guards in groups.items():
+        origin = repo_root / origin_rel
+        if not origin.exists():
+            continue
+        verdicts = assess_function_peers(origin, func, guards)
+        if not verdicts:
+            continue
+        covered.update((origin_rel, s) for s in guards)
+        commit = commits[(origin_rel, func)]
+        for v in verdicts:
+            rel = v.path.relative_to(repo_root).as_posix()
+            if rel in origins:
+                continue
+            who = f"`{v.owner}.{func}`" if v.owner else f"`{func}`"
+            out.append(Candidate(
+                file_path=rel,
+                origin_advisory=sig.advisory,
+                matched_resource_keywords=[],
+                missing_symbols=v.missing,
+                confidence=v.confidence,
+                rationale=(
+                    f"The fix for {sig.advisory.ghsa_id} (commit {commit[:12]}) added "
+                    f"{', '.join(f'`{s}`' for s in guards)} inside `{func}` in `{origin.name}`. "
+                    f"{who} in this file lacks {', '.join(f'`{m}`' for m in v.missing)}; "
+                    f"{v.holders} of {v.total} `{func}` definitions in this directory have it."
+                ),
+                peers_with_guard=v.holders,
+                peer_total=v.total,
+                origin_file=origin_rel,
+                fix_commit=commit,
+                score=round(v.score, 3),
+                function=f"{v.owner}.{func}" if v.owner else func,
+            ))
+    return out, covered
+
+
+def _consensus_candidates(sig: FixSignature, repo_root: Path) -> list[Candidate]:
+    """Function-level comparison first, then peers of each guarded file."""
+    out, covered = _function_candidates(sig, repo_root)
+    seen: set[str] = {c.file_path for c in out}
+    for origin_rel in sig.origin_files:
+        origin = repo_root / origin_rel
+        if not origin.exists():
+            continue  # renamed or removed since the fix; nothing to compare against
+        guards = [g.symbol for g in sig.guard_evidence
+                  if g.file_path == origin_rel and (origin_rel, g.symbol) not in covered]
+        guards = list(dict.fromkeys(guards))
+        if not guards:
+            continue
+        commit = next((g.commit for g in sig.guard_evidence if g.file_path == origin_rel), None)
+        router = is_router_file(origin)
+        for v in (assess_router_peers(origin, guards) if router else assess_peers(origin, guards)):
+            rel = v.path.relative_to(repo_root).as_posix()
+            if rel in seen or rel in sig.origin_files:
+                continue
+            seen.add(rel)
+            shape_note = {
+                True: "same handler shape as the fixed file",
+                False: "different shape from the fixed file",
+                None: "handler shape not determinable",
+            }[v.shape_match]
+            if router:
+                rationale = (
+                    f"The fix for {sig.advisory.ghsa_id} (commit {commit[:12] if commit else '?'}) added "
+                    f"{', '.join(f'`{g}`' for g in guards)} to the route table `{origin_rel}`. "
+                    f"This neighbouring route table lacks {', '.join(f'`{m}`' for m in v.missing)}; "
+                    f"`{v.best_guard}` is used by {v.peers_with_guard} of {v.peer_total} `{origin.name}` files "
+                    "in sibling modules. Check whether this module's routes need the same protection."
+                )
+            else:
+                rationale = (
+                    f"The fix for {sig.advisory.ghsa_id} (commit {commit[:12] if commit else '?'}) added "
+                    f"{', '.join(f'`{g}`' for g in guards)} to `{origin.name}`. "
+                    f"This file, in the same directory, lacks {', '.join(f'`{m}`' for m in v.missing)}; "
+                    f"`{v.best_guard}` is used by {v.peers_with_guard} of {v.peer_total} files in this directory. "
+                    f"Call-profile similarity to the fixed file: {v.similarity:.2f}; {shape_note}."
+                )
+            out.append(Candidate(
+                file_path=rel,
+                origin_advisory=sig.advisory,
+                matched_resource_keywords=[],
+                missing_symbols=v.missing,
+                confidence=v.confidence,
+                rationale=rationale,
+                peers_with_guard=v.peers_with_guard,
+                peer_total=v.peer_total,
+                origin_file=origin_rel,
+                fix_commit=commit,
+                score=round(v.score, 3),
+            ))
+    return out
