@@ -67,6 +67,9 @@ _FUNC_NAME_RES = [
     re.compile(r"\bfunc\s*(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\s*[\[(]"),          # Go
     re.compile(r"\b(?:function|def|fn)\s+&?([A-Za-z_]\w*)\s*\("),            # PHP, Python, JS, Rust
     re.compile(r"\b([A-Za-z_]\w*)\s*\([^()]*\)\s*(?::\s*[\w?\\|<>\[\]]+\s*)?(?:throws\s+[\w., ]+)?\s*\{?\s*$"),  # Java, C#, TS methods
+    # git cuts hunk headers at 80 characters, so a long Java/C# signature
+    # arrives without its closing parenthesis: `public void listRoles(Context ctx, ListRolesR`
+    re.compile(r"^\s*(?:[\w@<>\[\],.?]+\s+)+([A-Za-z_]\w*)\s*\([^)]*$"),
 ]
 _NOT_FUNC_NAMES = {"if", "for", "while", "switch", "catch", "return", "new", "else", "class", "elseif"}
 
@@ -87,7 +90,7 @@ GUARD_KEYWORDS = (
     "requirerole", "requireadmin", "requireauth", "resourcecontrol",
     "checkaccess", "checkpermission", "assertcan", "login_required",
     "permission_required", "preauthorize", "rolesallowed", "secured",
-    "currentteam", "reqadmin", "accesscontrol", "rbac",
+    "currentteam", "reqadmin", "accesscontrol", "rbac", "privilege",
     "gate", "guard", "middleware", "scope",
 )
 # Call names that contain a keyword but are not checks.
@@ -106,6 +109,8 @@ def last_segment(symbol: str) -> str:
 
 # snake_case accessors that contain a keyword but only fetch data.
 _SNAKE_NOT_GUARD_RE = re.compile(r"^(?:get|list|load|fetch|set|update|create|delete|filter|build|serialize)_", re.I)
+# getObjectPrivileges, listPermissions, setRole: accessors, not checks.
+_CAMEL_NOT_GUARD_RE = re.compile(r"^(?:get|list|load|fetch|set|update|create|delete|filter|build|serialize|to|from)[A-Z]")
 # has_folder_write_access, user_can_edit, check_chat_access, verify_owner...
 _SNAKE_GUARD_RE = re.compile(
     r"^(?:has|can|user_can|check|verify|ensure|assert|require|validate)_\w*"
@@ -129,7 +134,7 @@ def looks_like_guard(symbol: str) -> bool:
     # snake_case names (has_folder_write_access, is_admin) match the same
     # vocabulary as camelCase ones once the underscores are gone.
     lowered = name.lower().replace("_", "")
-    if lowered in GUARD_STOPLIST or _SNAKE_NOT_GUARD_RE.match(name):
+    if lowered in GUARD_STOPLIST or _SNAKE_NOT_GUARD_RE.match(name) or _CAMEL_NOT_GUARD_RE.match(name):
         return False
     if _CAN_PREFIX_RE.match(name) or _REQUIRE_PREFIX_RE.match(name) or _SNAKE_GUARD_RE.match(name):
         return True
@@ -274,11 +279,14 @@ SECURITY_MESSAGE_RE = re.compile(
 
 
 def _resolve_tag(repo: Path, version: str) -> str | None:
-    for name in (version, f"v{version}", f"release-{version}", f"{version}.0"):
+    for name in (version, f"v{version}", f"release-{version}", f"{repo.name}-{version}", f"{version}.0"):
         res = _git(repo, "rev-parse", "--verify", "--quiet", f"refs/tags/{name}^{{commit}}")
         if res.returncode == 0:
             return name
-    return None
+    # Product-prefixed tags (yamcs-5.13.2, server/v1.2.3): exact version after a separator.
+    listed = _git(repo, "tag", "-l", f"*{version}").stdout.split()
+    exact = [t for t in listed if re.search(rf"(?:^|[-_/v]){re.escape(version)}$", t)]
+    return min(exact, key=len) if exact else None
 
 
 def find_commits_by_version(
@@ -411,13 +419,20 @@ def mine_fix(repo: Path, shas: list[str], allow_fetch: bool = True,
             if change.path not in touched:
                 touched.append(change.path)
             before = {last_segment(s) for line in change.removed for s in extract_guard_tokens(line)}
+            stem = Path(change.path).stem
             for line, func in zip(change.added, change.added_funcs):
                 for sym in extract_guard_tokens(line):
-                    if not looks_like_guard(sym) or last_segment(sym) in before:
+                    if not looks_like_guard(sym) or last_segment(sym) in before or last_segment(sym) == stem:
                         continue
                     if any(g.symbol == sym and g.file_path == change.path and g.function == func for g in guards):
                         continue
                     guards.append(GuardEvidence(sym, change.path, line.strip()[:200], full, func))
+    # A check the fix defines and also calls elsewhere (Yamcs: Context's
+    # checkAnyObjectPrivilege, called from IndexesApi) is infrastructure:
+    # lines added inside it implement the check rather than use it, and its
+    # file's peers are not handlers. Its call sites are kept.
+    called = {last_segment(g.symbol) for g in guards}
+    guards = [g for g in guards if not (g.function and g.function in called)]
     origin_files: list[str] = []
     for g in guards:
         if g.file_path not in origin_files:

@@ -124,7 +124,7 @@ def test_end_to_end_signature_and_candidates(repo):
     cands = find_candidates(sig, root)
     assert cands[0].file_path == "api/items/item_fetch.go"
     assert cands[0].confidence == "high"
-    assert all(c.file_path != "api/items/item_file.go" for c in cands)
+    assert all(c.file_path != "api/items/item_file.go" or c.function for c in cands)
 
     sarif = json.loads(to_sarif([(sig, cands)], "o/r"))
     assert sarif["version"] == "2.1.0"
@@ -321,3 +321,95 @@ def test_equivalent_role_gates_count_as_the_role_check(text):
 def test_unrelated_admin_words_are_not_a_role_gate():
     from regression_hunter.gitfix import symbol_present
     assert not symbol_present("url = admin_url('x')\nlog('admin')\n", "role-check:admin")
+
+
+JAVA_API = """package org.example.api;
+
+public class RolesApi extends AbstractRolesApi<Context> {
+
+    @Override
+    public void listRoles(Context ctx, ListRolesRequest request, Observer<ListRolesResponse> observer) {
+{list_check}        observer.complete(ListRolesResponse.newBuilder().build());
+    }
+
+    @Override
+    public void getRole(Context ctx, GetRoleRequest request, Observer<RoleInfo> observer) {
+{get_check}        observer.complete(RoleInfo.newBuilder().build());
+    }
+
+    @Override
+    public void subscribeRoles(Context ctx, SubscribeRolesRequest request, Observer<RoleInfo> observer) {
+        observer.next(RoleInfo.newBuilder().build());
+    }
+
+    @Override
+    public void getOwnUser(Context ctx, Empty request, Observer<UserInfo> observer) {
+        observer.complete(toUserInfo(ctx.user));
+    }
+
+    @Override
+    public void deleteUser(Context ctx, DeleteUserRequest request, Observer<Empty> observer) {
+        ctx.checkSystemPrivilege(SystemPrivilege.ControlAccess);
+        observer.complete(Empty.getDefaultInstance());
+    }
+
+    private static RoleInfo toRoleInfo(Role role) {
+        return RoleInfo.newBuilder().build();
+    }
+}
+"""
+CHECK = "        ctx.checkSystemPrivilege(SystemPrivilege.ControlAccess);\n"
+
+
+def test_sibling_method_in_fixed_file_is_found(tmp_path):
+    root = tmp_path / "proj"
+    d = root / "core" / "src" / "main" / "java" / "org" / "example" / "api"
+    d.mkdir(parents=True)
+    _git(root, "init", "-q")
+    _git(root, "config", "user.email", "t@example.invalid")
+    _git(root, "config", "user.name", "Test")
+    _git(root, "config", "commit.gpgsign", "false")
+    f = d / "RolesApi.java"
+    f.write_text(JAVA_API.replace("{list_check}", "").replace("{get_check}", ""))
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "initial")
+    f.write_text(JAVA_API.replace("{list_check}", CHECK).replace("{get_check}", CHECK))
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "Add privilege checks on role requests")
+    sha = _git(root, "rev-parse", "HEAD")
+
+    adv = Advisory("GHSA-meth-test-0000", None, "Role enumeration", "", "medium", fix_commits=[sha])
+    sig = build_signature_from_repo(adv, root, allow_fetch=False)
+    assert sig.source == "diff"
+    cands = find_candidates(sig, root)
+    by_method = {c.function: c for c in cands if c.function}
+    assert by_method["subscribeRoles"].confidence == "high"      # same resource, unguarded
+    assert by_method["getOwnUser"].confidence != "high"          # different resource
+    assert "deleteUser" not in by_method                         # already has the check
+    assert "toRoleInfo" not in by_method                         # not a handler (no Context param)
+    assert "listRoles" not in by_method and "getRole" not in by_method  # fixed by the commit
+
+
+def test_function_name_from_truncated_hunk_header():
+    from regression_hunter.gitfix import function_name
+    assert function_name("public void listRoles(Context ctx, ListRolesRequest request, Observer<ListRolesR") == "listRoles"
+    assert function_name("public class RolesApi extends AbstractRolesApi<Context> {") is None
+
+
+def test_bare_package_private_helper_is_followed(tmp_path):
+    from regression_hunter.consensus import _with_local_helpers, function_bodies
+    src = """public class TcoApi {
+    @Override
+    public void getConfig(Context ctx, GetReq request, Observer<Conf> observer) {
+        Service tco = verifyService(ctx, request.getName());
+        observer.complete(tco.getConfig());
+    }
+
+    Service verifyService(Context ctx, String name) throws HttpException {
+        ctx.checkSystemPrivilege(SystemPrivilege.ControlTimeCorrelation);
+        return lookup(name);
+    }
+}
+"""
+    body = function_bodies(src, "getConfig", ".java")[0][1]
+    assert "checkSystemPrivilege" in _with_local_helpers(src, body, ".java")

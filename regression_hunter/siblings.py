@@ -16,9 +16,11 @@ Two search tiers, in order of confidence:
 """
 from __future__ import annotations
 
+import re
+import subprocess
 from pathlib import Path
 
-from .consensus import assess_function_peers, assess_peers, assess_router_peers, is_router_file
+from .consensus import assess_function_peers, assess_peers, assess_sibling_methods, assess_router_peers, is_router_file
 from .models import Candidate, FixSignature
 
 SOURCE_EXTENSIONS = {
@@ -174,10 +176,10 @@ def find_candidates(sig: FixSignature, repo_root: Path) -> list[Candidate]:
         if origin_path.exists():
             candidates.extend(_same_directory_candidates(sig, origin_path, repo_root))
 
-    # A file the fix itself changed must never be flagged as a candidate for
-    # its own regression, however the passes above characterize it.
+    # A file the fix itself changed is never flagged as a whole; only a named
+    # method in it that the fix did not touch can be (sibling-method pass).
     exclude = {c.file_path for c in candidates} | set(origins)
-    candidates = [c for c in candidates if c.file_path not in set(origins)]
+    candidates = [c for c in candidates if c.file_path not in set(origins) or c.function]
     candidates.extend(_repo_wide_keyword_candidates(sig, repo_root, exclude=exclude))
 
     order = {"high": 0, "medium": 1, "low": 2}
@@ -241,9 +243,88 @@ def _function_candidates(sig: FixSignature, repo_root: Path) -> tuple[list[Candi
     return out, covered
 
 
+_GROUP_DEF = r"{var}\s*:?=\s*[\w.]+\.Group\(([^\n]*)\)"
+
+
+def _mount_guards(repo_root: Path, origin_rel: str, method: str) -> list[str]:
+    """Middleware applied where a Go route-registration function is mounted.
+
+    nginx-ui's backup.InitSetupRouter(setup) registers an unauthenticated
+    restore route, but `setup` is `root.Group("/setup", middleware.SetupAuthRequired())`
+    in router/routers.go. Looking only at the router file misses that."""
+    if not origin_rel.endswith(".go"):
+        return []
+    pkg = Path(origin_rel).parent.name
+    res = subprocess.run(
+        ["git", "-C", str(repo_root), "grep", "-n", "-E", rf"\b{re.escape(pkg)}\.{re.escape(method)}\(\s*\w+", "--", "*.go"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    found: list[str] = []
+    for hit in res.stdout.splitlines()[:5]:
+        path, _, rest = hit.split(":", 2)
+        m = re.search(rf"\b{re.escape(pkg)}\.{re.escape(method)}\(\s*(\w+)", rest)
+        if not m:
+            continue
+        try:
+            text = (repo_root / path).read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for g in re.finditer(_GROUP_DEF.format(var=re.escape(m.group(1))), text):
+            found += re.findall(r"(?:middleware\.)?\b([A-Z]\w*(?:Auth|Required|Require|Guard|Only|Admin)\w*)\s*\(", g.group(1))
+    return list(dict.fromkeys(found))
+
+
+def _sibling_method_candidates(sig: FixSignature, repo_root: Path) -> list[Candidate]:
+    """Handlers in the fixed file itself that the fix did not touch."""
+    out: list[Candidate] = []
+    for origin_rel in sig.origin_files:
+        origin = repo_root / origin_rel
+        if not origin.exists():
+            continue
+        evidence = [g for g in sig.guard_evidence if g.file_path == origin_rel]
+        funcs = [g.function for g in evidence if g.function]
+        if not funcs:
+            continue
+        guards = list(dict.fromkeys(g.symbol for g in evidence))
+        commit = evidence[0].commit
+        for v in assess_sibling_methods(origin, guards, funcs):
+            mounted = _mount_guards(repo_root, origin_rel, v.method)
+            if mounted:
+                v.other_guards = (v.other_guards or []) + [f"{m} (where it is mounted)" for m in mounted]
+                v.confidence, v.score = "low", v.score * 0.6
+            fixed = ", ".join(f"`{f}`" for f in list(dict.fromkeys(funcs))[:4])
+            rationale = (
+                f"The fix for {sig.advisory.ghsa_id} (commit {commit[:12]}) added "
+                f"{', '.join(f'`{g}`' for g in guards[:3])} to {fixed} in this file. "
+                f"`{v.method}` is a handler of the same kind in the same file and has none of them; "
+                f"{v.guarded} of {v.handlers} such handlers here do."
+            )
+            if v.shared_nouns:
+                rationale += f" It works on the same resource ({', '.join(v.shared_nouns)})."
+            if v.other_guards:
+                rationale += (f" It does call {', '.join(f'`{o}`' for o in v.other_guards[:3])}, "
+                              "which may be an equivalent check (downgraded).")
+            out.append(Candidate(
+                file_path=origin_rel,
+                origin_advisory=sig.advisory,
+                matched_resource_keywords=[],
+                missing_symbols=v.missing,
+                confidence=v.confidence,
+                rationale=rationale,
+                peers_with_guard=v.guarded,
+                peer_total=v.handlers,
+                origin_file=origin_rel,
+                fix_commit=commit,
+                score=round(v.score, 3),
+                function=v.method,
+            ))
+    return out
+
+
 def _consensus_candidates(sig: FixSignature, repo_root: Path) -> list[Candidate]:
     """Function-level comparison first, then peers of each guarded file."""
     out, covered = _function_candidates(sig, repo_root)
+    out += _sibling_method_candidates(sig, repo_root)
     seen: set[str] = {c.file_path for c in out}
     for origin_rel in sig.origin_files:
         origin = repo_root / origin_rel

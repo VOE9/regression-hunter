@@ -178,7 +178,10 @@ def function_bodies(text: str, name: str, suffix: str) -> list[tuple[str, str]]:
         owner = m.group(1) if suffix == ".go" and m.groups() and m.group(1) else ""
         start = m.start()
         if suffix in _BRACE_LANGS:
-            brace = text.find("{", m.end())
+            # From the start of the definition, not the end of the match: the
+            # signature pattern may already have consumed the opening brace,
+            # and searching after it would take the next method's body.
+            brace = text.find("{", m.start())
             if brace < 0:
                 continue
             depth, i = 0, brace
@@ -230,7 +233,17 @@ def _with_local_helpers(text: str, body: str, suffix: str) -> str:
     level deep: a one-line action that delegates to `$this->createRequestFor()`
     is checked together with that helper."""
     extra = []
-    for name in dict.fromkeys(_LOCAL_CALL_RE.findall(body)):
+    names = list(_LOCAL_CALL_RE.findall(body))
+    if suffix in _BRACE_LANGS:
+        # Java/C#/Kotlin/Go call same-class helpers bare: `verifyService(ctx, ...)`.
+        # A helper may be package-private (no modifier), so look for its body
+        # directly rather than in method_names().
+        names += [n for n in re.findall(r"(?<![.\w])(\w+)\s*\(", body)
+                  if n not in _NOT_METHOD and n not in names]
+    own = re.search(r"(\w+)\s*\(", body)
+    for name in dict.fromkeys(names):
+        if own and name == own.group(1):
+            continue  # recursion or the method's own signature
         extra += [b for _, b in function_bodies(text, name, suffix)]
     return "\n".join([body] + extra)
 
@@ -405,5 +418,143 @@ def assess_peers(origin: Path, guards: list[str]) -> list[PeerVerdict]:
             confidence, score = "low", score * 0.3
         verdicts.append(PeerVerdict(peer, missing, best_holders, family, shape_match, similarity, score,
                                     confidence, best_guard, covered_by))
+    verdicts.sort(key=lambda v: -v.score)
+    return verdicts
+
+
+# --- Sibling methods inside the fixed file --------------------------------
+#
+# Java/Kotlin/C# API classes (and large Go/PHP/Python modules) hold dozens of
+# handlers in one file. When a fix adds a check to some of them, the most
+# likely place for the one it forgot is the same file. Yamcs is the model:
+# a fix added privilege checks to REST handlers in PacketsApi, and a later
+# advisory found the WebSocket handlers in the same classes still lacked them.
+
+_ALL_DEFS = {
+    ".go": re.compile(r"^func\s*(?:\([^)]*\)\s*)?(\w+)\s*[\[(]", re.M),
+    ".py": re.compile(r"^[ \t]*(?:async\s+)?def\s+(\w+)\s*\(", re.M),
+    ".rb": re.compile(r"^[ \t]*def\s+(?:self\.)?(\w+)", re.M),
+    "brace": re.compile(
+        r"\bfunction\s+&?(\w+)\s*\("
+        r"|^[ \t]*(?:(?:public|protected|private|internal|static|final|override|open|abstract|async|"
+        r"virtual|suspend|synchronized|fun)\s+)+[\w<>\[\],.?: ]*?\b(\w+)\s*\(",
+        re.M),
+}
+_NOT_METHOD = {"if", "for", "while", "switch", "catch", "return", "new", "synchronized", "class", "interface"}
+_VERBS = {
+    "get", "list", "create", "update", "delete", "remove", "add", "set", "put", "post", "patch", "save",
+    "store", "show", "index", "edit", "destroy", "subscribe", "unsubscribe", "stream", "find", "fetch",
+    "load", "read", "write", "handle", "do", "on", "process", "export", "import", "batch", "start",
+    "stop", "check", "is", "has", "can", "action", "all", "by", "id", "for", "to", "from", "and", "with",
+    "request", "response", "api", "async", "new",
+}
+
+
+def method_names(text: str, suffix: str) -> list[str]:
+    regex = _ALL_DEFS.get(suffix, _ALL_DEFS["brace"])
+    names = []
+    for m in regex.finditer(text):
+        name = next((g for g in m.groups() if g), None)
+        if name and name not in _NOT_METHOD and name not in names:
+            names.append(name)
+    return names
+
+
+def _nouns(name: str) -> set[str]:
+    words = re.findall(r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])", name.replace("_", " "))
+    out = set()
+    for w in words:
+        w = w.lower()
+        if w in _VERBS or len(w) < 3:
+            continue
+        out.add(w[:-1] if w.endswith("s") and len(w) > 3 else w)  # roles -> role
+    return out
+
+
+def _signature_kind(body: str, suffix: str) -> str:
+    """A coarse handler kind: the first parameter's type for typed languages
+    (`Context`, `*gin.Context`, `Request`), the decorator family for Python."""
+    head = body.split("{", 1)[0] if suffix != ".py" else body.split(":\n", 1)[0]
+    params = head[head.find("(") + 1:]
+    first = params.split(",")[0].strip()
+    if suffix == ".go":
+        parts = first.split()
+        return parts[-1] if len(parts) > 1 else ""
+    if suffix in {".java", ".cs", ".scala"}:
+        parts = re.sub(r"@\w+(?:\([^)]*\))?\s*", "", first).split()
+        return parts[0] if len(parts) > 1 else ""
+    if suffix in {".kt", ".ts", ".tsx"} and ":" in first:
+        return first.split(":", 1)[1].strip().split("<")[0]
+    if suffix == ".php":
+        parts = first.split()
+        return parts[0] if len(parts) > 1 and not parts[0].startswith("$") else ""
+    return ""
+
+
+def _is_reachable(name: str, body: str, suffix: str) -> bool:
+    """Private/protected methods (and Python `_helpers`) are not entry points:
+    Winter's ImportExportController flagged its protected form-widget builders."""
+    head = body.split("(", 1)[0]
+    if re.search(r"\b(?:private|protected)\b", head):
+        return False
+    if suffix == ".py" and name.startswith("_"):
+        return False
+    return True
+
+
+@dataclass
+class MethodVerdict:
+    method: str
+    missing: list[str]
+    guarded: int
+    handlers: int
+    score: float
+    confidence: str
+    shared_nouns: list[str]
+    other_guards: list[str] | None
+
+
+def assess_sibling_methods(origin: Path, guards: list[str], guarded_functions: list[str]) -> list[MethodVerdict]:
+    """Methods of the fixed file that look like the handlers the fix guarded
+    (same first-parameter type) but carry none of its guards."""
+    suffix = origin.suffix.lower()
+    text = _read(origin)
+    bodies: dict[str, str] = {}
+    for name in method_names(text, suffix):
+        found = function_bodies(text, name, suffix)
+        if found:
+            bodies[name] = found[0][1]
+    fixed = [f for f in dict.fromkeys(guarded_functions) if f in bodies]
+    if not fixed:
+        return []
+    kinds = {_signature_kind(bodies[f], suffix) for f in fixed} - {""}
+    handlers = [n for n, b in bodies.items()
+                if (not kinds or _signature_kind(b, suffix) in kinds) and _is_reachable(n, b, suffix)]
+    if len(handlers) < 3:
+        return []
+    guard_names = {last_segment(g) for g in guards}
+    has_guard = {n: any(symbol_present(_with_local_helpers(text, bodies[n], suffix), g) for g in guards)
+                 for n in handlers}
+    guarded = sum(has_guard.values())
+    consensus = guarded / len(handlers)
+    fixed_nouns = set().union(*(_nouns(f) for f in fixed))
+    verdicts = []
+    for name in handlers:
+        if has_guard[name] or name in fixed:
+            continue
+        expanded = _with_local_helpers(text, bodies[name], suffix)
+        others = sorted(g for g in _guard_calls(expanded) if last_segment(g) not in guard_names)
+        shared = sorted(_nouns(name) & fixed_nouns)
+        score = 0.45 * consensus + 0.35 * (1.0 if shared else 0.0) + 0.20 * (0.0 if others else 1.0)
+        if others:
+            confidence = "low"
+        elif shared and consensus >= 0.5:
+            confidence = "high"
+        elif shared or consensus >= 0.5:
+            confidence = "medium"
+        else:
+            confidence = "low"
+        verdicts.append(MethodVerdict(name, list(guards), guarded, len(handlers), score, confidence,
+                                      shared, others or None))
     verdicts.sort(key=lambda v: -v.score)
     return verdicts

@@ -128,6 +128,34 @@ gap. That is the expected outcome on heavily audited projects, and the
 precision numbers, not a find, are what this round measured.
 - **Collection endpoints** (Portainer `list`): handled by requiring a twin.
 
+### Third round (2026-12-15): ten projects
+
+Added a fourth comparison level, **sibling methods inside the fixed file**:
+handlers in the same class with the same first-parameter type (`Context ctx`)
+that the fix did not touch and that carry none of its guards. `high` needs a
+shared resource noun with a fixed method (`listRoles` fixed, `subscribeRoles`
+not) and at least half the handlers guarded. This is the pattern of Yamcs
+GHSA-fwww-cp23-7f5g (WebSocket handlers omitting checks their REST siblings
+enforce).
+
+False-positive classes found and handled in this round:
+
+- **Checks through a same-class helper** called without `this.` (Yamcs:
+  every TimeCorrelationApi handler calls `verifyService()`, which checks the
+  privilege; the helper is package-private). Bare calls to methods defined
+  in the same file are followed one level.
+- **Middleware applied where a Go router is mounted** (nginx-ui:
+  `backup.InitSetupRouter(setup)` with `setup := root.Group("/setup",
+  middleware.SetupAuthRequired())`). The mount site is found with `git grep`.
+- **Non-entry-point methods** (Winter: protected form-widget builders).
+  `private`/`protected` methods and Python `_helpers` are not handlers.
+- **Check implementations** (Yamcs: lines added inside `Context.checkAnyObjectPrivilege`
+  and `User.hasAnyObjectPrivilege`, which the same fix calls elsewhere).
+  Evidence inside a function the fix also calls is dropped.
+
+Result: 10 projects, 74 advisories, fix commit read for 41; 3 `high` leads
+remain, all read by hand, none a vulnerability. Portainer validation unchanged.
+
 ## Why "candidates for review," never "findings"
 
 The bug bounty and open-source security community has a documented,
