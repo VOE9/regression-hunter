@@ -240,7 +240,12 @@ def _with_local_helpers(text: str, body: str, suffix: str) -> str:
         # directly rather than in method_names().
         names += [n for n in re.findall(r"(?<![.\w])(\w+)\s*\(", body)
                   if n not in _NOT_METHOD and n not in names]
-    own = re.search(r"(\w+)\s*\(", body)
+    if suffix == ".go":
+        # Go methods call siblings through the receiver: `handler.updateStackInTx(...)`.
+        recv = re.match(r"\s*func\s*\(\s*(\w+)\s+\*?\w+", body)
+        if recv:
+            names += [n for n in re.findall(rf"\b{recv.group(1)}\.(\w+)\s*\(", body) if n not in names]
+    own = re.search(r"(?:func\s*\([^)]*\)\s*)?(\w+)\s*\(", body)
     for name in dict.fromkeys(names):
         if own and name == own.group(1):
             continue  # recursion or the method's own signature

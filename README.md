@@ -5,6 +5,11 @@ security fix may not have been applied to a structurally similar
 ("sibling") piece of code elsewhere in the same codebase — a pattern
 security researchers call **variant analysis**.
 
+Since 0.3 it also has an **audit mode** that needs no advisory at all:
+in each directory of request handlers it learns the access check most of
+them make, and lists the handlers that make none of it (see
+[Audit mode](#audit-mode)).
+
 **This tool does not find vulnerabilities.** It produces a short,
 ranked list of files worth a human researcher's attention, drawn from a
 project's own security advisory history. See [METHODOLOGY.md](METHODOLOGY.md)
@@ -96,6 +101,7 @@ python3 -m regression_hunter <owner>/<repo> --clone-path /path/to/clone --format
 Options:
 
 ```
+--audit                                      no advisory: flag handlers that skip their directory's own access check
 --ghsa GHSA-ID                               analyse only these advisories (repeatable), read from OSV.dev
 --min-severity {critical,high,medium,low}   only consider advisories at or above this severity
 --limit N                                    process at most N advisories (default 20, most severe/recent first)
@@ -106,6 +112,43 @@ Options:
 --no-fetch                                   never fetch a missing fix commit from origin
 --offline                                    use only cached advisory data; no network
 ```
+
+## Audit mode
+
+```bash
+python3 -m regression_hunter <owner>/<repo> --clone-path /path/to/clone --audit --min-confidence medium
+```
+
+Advisory-driven mode only helps projects that have published advisories, and
+those projects have usually swept the bug class already. Audit mode drops the
+advisory. It reads every request handler it recognises:
+
+| Stack | Recognised as a handler |
+| --- | --- |
+| Go | `(w http.ResponseWriter, r *http.Request)`, gin / echo / fiber / fastglue contexts, lxd-style `(…, r *http.Request) response.Response`; only if something passes it as a value (a route), not just calls it |
+| Python | `@router.get/post/…`, `@app.route`, `@api_view`, `@action`; `(self, request, …)` in view modules |
+| Java / Kotlin | `@Get/Post/…Mapping`, JAX-RS `@GET`/`@Path`, `(Context ctx, …)` API classes |
+| PHP | public methods of `*Controller` classes, `#[Route]`, single-action `__invoke` classes |
+| C# | `[HttpGet]`/`[HttpPost]`/`[Route]` actions |
+
+For each one it collects the access checks it makes: calls, decorators and
+annotations, FastAPI `Depends(...)`, ownership and role comparisons, checks
+in helpers up to two calls down (including PHP traits), Laravel FormRequest
+`authorize()`, and filters to accessible ids. Then, per directory (Go-style
+one-handler-per-file) and per controller file, it finds the check that at
+least 60% of the handlers make, and lists the ones that make none.
+
+A lead is `high` only when the convention is a named check (not just a
+`Forbidden` response), the handler reads an object named in the request, its
+name is not a list/create/login/public endpoint, it makes no other check,
+and its route is not wrapped in a guarding middleware (route lines, Go
+sub-router `.Use(...)`, enclosing Laravel `Route::group` middleware).
+Authentication alone (`Depends(get_verified_user)`, `AuthenticatedAccess`,
+`RequireAuth`) is not counted as a check.
+
+Validation, with no advisory given: Portainer **2.45.4** → one `high`,
+`customtemplate_git_fetch.go`, the file of GHSA-6r22-33xp-p9xp;
+**2.45.5** (fixed) → none.
 
 ## Worked example
 

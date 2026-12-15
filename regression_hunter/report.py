@@ -90,3 +90,41 @@ def render_report(signatures_and_candidates: list[tuple[FixSignature, list[Candi
         lines.append("")
 
     return "\n".join(lines)
+
+
+def render_audit_report(leads, repo_label: str) -> str:
+    """Markdown for --audit mode: no advisory, the directory's majority is the reference."""
+    lines = [f"# regression-hunter audit — {repo_label}", ""]
+    lines.append(
+        "**This report lists CANDIDATES for manual review, not vulnerabilities.** No advisory was "
+        "used: in each directory of request handlers, the access check most handlers make is taken "
+        "as the project's convention, and handlers that make none of it are listed. Many will be "
+        "public by design, guarded by a route middleware the tool did not see, or checked further down."
+    )
+    lines.append("")
+    by_conf = {k: [l for l in leads if l.confidence == k] for k in ("high", "medium", "low")}
+    lines.append(f"{len(leads)} leads: {len(by_conf['high'])} high, {len(by_conf['medium'])} medium, "
+                 f"{len(by_conf['low'])} low.")
+    lines.append("")
+    for conf in ("high", "medium", "low"):
+        if not by_conf[conf]:
+            continue
+        lines.append(f"## {conf.capitalize()}")
+        lines.append("")
+        for l in by_conf[conf]:
+            lines.append(f"### `{l.file_path}:{l.line}` — `{l.function}`")
+            lines.append("")
+            lines.append(f"**Score:** {l.score:.2f}; {l.holders}/{l.group_total} handlers in `{l.group}` "
+                         f"make the check.")
+            lines.append("")
+            lines.append(l.rationale)
+            if l.examples:
+                lines.append("")
+                lines.append("Handlers that do make it: " + ", ".join(f"`{e}`" for e in l.examples))
+            lines.append("")
+            lines.append("---")
+            lines.append("")
+    if not leads:
+        lines.append("No handler skips its directory's access check. That is a real (if quiet) result.")
+        lines.append("")
+    return "\n".join(lines)

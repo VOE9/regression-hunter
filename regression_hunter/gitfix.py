@@ -125,6 +125,15 @@ _GATE_CALL_RE = re.compile(
 )
 
 
+# IsSystemAdmin, UserIsProjectMember, hasWorkspaceOwner; CheckProjectAccess,
+# verifyProjectPermission; respondAdminRequired.
+_CAMEL_ROLE_GUARD_RE = re.compile(
+    r"^(?:[Ii]s|[Uu]serIs|[Hh]as|[Uu]serHas)[A-Z]\w*(?:Admin|Owner|Member|Manager|Superuser|SuperUser|Moderator|Staff)$"
+    r"|^(?:[Cc]heck|[Vv]erify|[Aa]ssert|[Ee]nforce)[A-Z]\w*(?:Access|Permission|Permissions|Owner|Ownership|Role|Admin)$"
+    r"|(?:Admin|Permission|Role|Owner)Required$"
+)
+
+
 def looks_like_guard(symbol: str) -> bool:
     if symbol.startswith(("deny:", "type-check:", "owner-check:", "role-check:")):
         return True  # only ever produced from refusal-shaped code
@@ -136,7 +145,8 @@ def looks_like_guard(symbol: str) -> bool:
     lowered = name.lower().replace("_", "")
     if lowered in GUARD_STOPLIST or _SNAKE_NOT_GUARD_RE.match(name) or _CAMEL_NOT_GUARD_RE.match(name):
         return False
-    if _CAN_PREFIX_RE.match(name) or _REQUIRE_PREFIX_RE.match(name) or _SNAKE_GUARD_RE.match(name):
+    if (_CAN_PREFIX_RE.match(name) or _REQUIRE_PREFIX_RE.match(name) or _SNAKE_GUARD_RE.match(name)
+            or _CAMEL_ROLE_GUARD_RE.search(name)):
         return True
     # Short keywords (acl, rbac) must be a whole word of the name, or
     # `_metadata_clause` ("metad-acl-ause") reads as an ACL check.

@@ -99,3 +99,47 @@ def to_sarif(results: list[tuple[FixSignature, list[Candidate]]], repo_label: st
         }],
     }
     return json.dumps(sarif, indent=2)
+
+
+def _lead_dict(l) -> dict:
+    return {
+        "file": l.file_path, "line": l.line, "function": l.function, "confidence": l.confidence,
+        "score": l.score, "conventional_guards": l.missing, "holders": l.holders,
+        "group_total": l.group_total, "group": l.group, "other_guards": l.other_guards,
+        "route_guards": l.route_guards, "reads_object_from_request": l.object_ref,
+        "examples": l.examples, "rationale": l.rationale,
+    }
+
+
+def audit_to_json(leads, repo_label: str) -> str:
+    return json.dumps({"tool": "regression-hunter", "version": __version__, "mode": "audit",
+                       "repository": repo_label, "leads": [_lead_dict(l) for l in leads]}, indent=2)
+
+
+def audit_to_sarif(leads, repo_label: str) -> str:
+    rule = {
+        "id": "audit/handler-skips-directory-check",
+        "name": "HandlerSkipsConventionalCheck",
+        "shortDescription": {"text": "Handler makes none of the access checks its neighbours make"},
+        "fullDescription": {"text": "Most request handlers in this directory call an access check; "
+                                    "this one calls none of them. Verify it is public by design or "
+                                    "guarded elsewhere."},
+        "helpUri": "https://github.com/VOE9/regression-hunter#audit-mode",
+        "properties": {"tags": ["security", "authorization", "peer-consensus"]},
+    }
+    results = [{
+        "ruleId": rule["id"],
+        "level": SARIF_LEVEL.get(l.confidence, "note"),
+        "message": {"text": l.rationale},
+        "locations": [{"physicalLocation": {"artifactLocation": {"uri": l.file_path},
+                                            "region": {"startLine": max(l.line, 1)}}}],
+        "properties": {"confidence": l.confidence, "score": l.score, "function": l.function,
+                       "conventionalGuards": l.missing},
+    } for l in leads]
+    return json.dumps({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json", "version": "2.1.0",
+        "runs": [{"tool": {"driver": {"name": "regression-hunter", "version": __version__,
+                                      "informationUri": "https://github.com/VOE9/regression-hunter",
+                                      "rules": [rule] if leads else []}},
+                  "results": results, "properties": {"repository": repo_label, "mode": "audit"}}],
+    }, indent=2)

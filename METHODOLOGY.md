@@ -156,6 +156,46 @@ False-positive classes found and handled in this round:
 Result: 10 projects, 74 advisories, fix commit read for 41; 3 `high` leads
 remain, all read by hand, none a vulnerability. Portainer validation unchanged.
 
+## Audit mode (0.3, 2026-12-15): no advisory needed
+
+Five rounds of advisory-driven runs found no reportable bug, for a reason
+that showed in the triage: a project that publishes advisories sweeps the
+whole class after each one (TeamPass and daptin added project-wide helpers
+and use them everywhere). Choosing targets by their advisories chose the
+best-defended code.
+
+Audit mode keeps the peer-consensus idea and drops the advisory: the
+majority of a directory's handlers is the reference. It is scored as
+0.45·consensus + 0.25·(no other check) + 0.20·(reads an object named in the
+request) + 0.10·(not a collection/public endpoint), then capped by the
+rules in the README.
+
+Calibration: run on the 19 projects already triaged in rounds 1–5, where
+every lead was known. The first run gave 40 `high` leads; each was read,
+its false-positive class named, and the class handled:
+
+| Class | Example | Handling |
+| --- | --- | --- |
+| Request-shape checks | Formie `requirePostRequest()` | not an access check |
+| Check in a trait, two calls down | Snipe-IT `adjustQuantity` → `runAdjustQuantity` → `authorize` | traits followed, depth 2 |
+| FormRequest authorization | Laravel `AdjustQuantityRequest::authorize()` | counts unless it returns `true` |
+| Declared anonymous actions | Craft `$allowAnonymous = ['refresh-tokens']` | skipped |
+| Admin router, user-facing route | open-webui per-user valves | `medium` at most |
+| Large mixed controller directories | Snipe-IT `Controllers/` (40 controllers) | controller's own convention first |
+| Group middleware | Laravel `Route::group(['middleware' => …])`, Go `adminRouter.Use(AdminAccess)` | downgraded |
+| Helpers that take the request | Portainer `respondFromCache(w, r)` | Go functions must be used as a value |
+| Error classifiers | `k8serrors.IsForbidden(err)` | not a check |
+| Self-scoped, sign-in, list and dropdown endpoints | `getCurrentUserInfo`, `StartPortalLogin`, `GetChannels`, `selectlist` | `medium` at most |
+
+After calibration: 0 `high` on 17 of the 19 projects, Portainer 2.45.4 → only
+the real bug.
+
+First new-target round: 8 active multi-user projects with a security policy
+and 0–3 published advisories. Leads were read by hand. They led to one
+confirmed missing-authorization bug and two low-severity access-control
+gaps. They go to the maintainers privately; projects and details are
+withheld here until fixes are published.
+
 ## Why "candidates for review," never "findings"
 
 The bug bounty and open-source security community has a documented,

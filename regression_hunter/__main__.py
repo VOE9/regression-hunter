@@ -31,7 +31,7 @@ def main(argv: list[str] | None = None) -> int:
             "Produces a list for MANUAL review, not findings."
         ),
     )
-    parser.add_argument("repo", help="owner/repo, e.g. portainer/portainer")
+    parser.add_argument("repo", help="owner/repo, e.g. portainer/portainer (a label only in --audit mode)")
     parser.add_argument(
         "--clone-path", required=True, type=Path,
         help="path to an existing local clone of the repo to search",
@@ -64,6 +64,11 @@ def main(argv: list[str] | None = None) -> int:
         "--offline", action="store_true",
         help="use only cached advisory data; make no network requests",
     )
+    parser.add_argument(
+        "--audit", action="store_true",
+        help="no advisory needed: learn each handler directory's own access check from the majority "
+             "and list the handlers that skip it",
+    )
     parser.add_argument("--format", choices=["md", "json", "sarif"], default="md")
     parser.add_argument(
         "--out", type=Path, default=None,
@@ -77,6 +82,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.clone_path.is_dir():
         parser.error(f"--clone-path {args.clone_path} is not a directory")
+
+    if args.audit:
+        return _run_audit(args)
 
     if args.ghsa:
         advisories = []
@@ -144,6 +152,38 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         print(report)
 
+    return 0
+
+
+def _emit(report: str, out: Path | None) -> None:
+    if out:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(report, encoding="utf-8")
+        print(f"[*] Report written to {out}", file=sys.stderr)
+    else:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        print(report)
+
+
+def _run_audit(args) -> int:
+    from .audit import audit
+    from .export import audit_to_json, audit_to_sarif
+    from .report import render_audit_report
+
+    print(f"[*] Auditing {args.clone_path} for handlers that skip their directory's access check...",
+          file=sys.stderr)
+    rank = {"high": 0, "medium": 1, "low": 2}
+    leads = [l for l in audit(args.clone_path) if rank[l.confidence] <= rank[args.min_confidence]]
+    counts = {k: sum(1 for l in leads if l.confidence == k) for k in rank}
+    print(f"[*] {len(leads)} lead(s): {counts['high']} high, {counts['medium']} medium, {counts['low']} low",
+          file=sys.stderr)
+    if args.format == "json":
+        report = audit_to_json(leads, args.repo)
+    elif args.format == "sarif":
+        report = audit_to_sarif(leads, args.repo)
+    else:
+        report = render_audit_report(leads, args.repo)
+    _emit(report, args.out)
     return 0
 
 
